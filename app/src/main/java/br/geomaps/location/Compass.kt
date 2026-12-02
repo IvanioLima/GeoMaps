@@ -41,6 +41,8 @@ class Compass(private val context: Context) : SensorEventListener {
     private val rm = FloatArray(9)
     private val remapped = FloatArray(9)
     private val orient = FloatArray(3)
+    private var lastEmitMs = 0L
+    private var lastEmittedAz: Float? = null
 
     override fun onSensorChanged(e: SensorEvent) {
         SensorManager.getRotationMatrixFromVector(rm, e.values)
@@ -64,7 +66,18 @@ class Compass(private val context: Context) : SensorEventListener {
             az = (s + d * 0.25f + 360f) % 360f
         }
         smooth = az
-        _azimuth.value = az
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = lastEmittedAz
+        val diff = if (prev == null) 360f else {
+            var dd = kotlin.math.abs(az - prev)
+            if (dd > 180f) dd = 360f - dd
+            dd
+        }
+        if (prev == null || (now - lastEmitMs >= 90L && diff >= 1.0f)) {
+            lastEmitMs = now
+            lastEmittedAz = az
+            _azimuth.value = az
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}

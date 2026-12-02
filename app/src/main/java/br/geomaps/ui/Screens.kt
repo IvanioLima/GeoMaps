@@ -165,6 +165,7 @@ fun ProjectsScreen(vm: MainViewModel, onImport: (Long?) -> Unit) {
                             mi("Duplicar") { vm.duplicateProject(p.id) }
                             mi("Mesclar com outros projetos") { vm.dialog.value = Dialog.MergeProjects(p.id) }
                             mi("Formulário de atributos") { vm.screenArg.value = p.id; vm.screen.value = Screen.FORM }
+                            mi("Aplicar MDE em lote") { vm.dialog.value = Dialog.ApplyDem(null, p.id, p.name) }
                             mi("Histórico de versões") { vm.screenArg.value = p.id; vm.screen.value = Screen.VERSIONS }
                             mi("Excluir") {
                                 vm.dialog.value = Dialog.Confirm("Excluir projeto", "Excluir \"${p.name}\" e seus ${p.featureCount} elementos? Esta ação não pode ser desfeita.") { vm.deleteProject(p.id) }
@@ -224,15 +225,17 @@ fun FeatureListScreen(vm: MainViewModel) {
                     Column(Modifier.weight(1f)) {
                         Text(f.name.ifBlank { "(sem nome)" }, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         val proj = projects.firstOrNull { it.id == f.projectId }?.name ?: ""
-                        val extra = when (val g = f.geom) {
-                            is Geom.Pt -> CoordFormat.format(g.c.lat, g.c.lon, settings.coordPrefs)
-                            is Geom.Line -> CoordFormat.distance(GeoMath.length(g), settings.useKm)
-                            is Geom.Poly -> CoordFormat.area(GeoMath.area(g), settings.useKm)
+                        val extra = remember(f.id, f.geom, settings.coordPrefs, settings.useKm) {
+                            when (val g = f.geom) {
+                                is Geom.Pt -> CoordFormat.format(g.c.lat, g.c.lon, settings.coordPrefs)
+                                is Geom.Line -> CoordFormat.distance(GeoMath.length(g), settings.useKm)
+                                is Geom.Poly -> CoordFormat.area(GeoMath.area(g), settings.useKm)
+                            }
                         }
                         Text(listOf(f.category, proj, extra).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, maxLines = 2)
                     }
                     fix?.let { fx ->
-                        val c = GeoMath.centroid(f.geom.allCoords())
+                        val c = remember(f.id, f.geom) { GeoMath.centroid(f.geom.allCoords()) }
                         Text(CoordFormat.distance(GeoMath.haversine(fx.lat, fx.lon, c.lat, c.lon), settings.useKm), style = MaterialTheme.typography.labelSmall)
                     }
                 }
@@ -251,6 +254,7 @@ fun SettingsScreen(vm: MainViewModel) {
     FullScreen("Configurações", { vm.screen.value = Screen.NONE }) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             SyncSettings(vm, s)
+            ExternalGnssSettings(vm, s)
 
             SectionTitle("Atualização do GPS")
             for (p in GpsProfile.entries) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { st.update { it.copy(gpsProfile = p) } }) {
@@ -309,6 +313,14 @@ fun SettingsScreen(vm: MainViewModel) {
                 RadioButton(s.demSource == "srtm", { st.update { it.copy(demSource = "srtm") } }); Text("SRTM 1\"")
             }
 
+            SectionTitle("Fotos em campo")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(s.photoWatermark, { v -> st.update { it.copy(photoWatermark = v) } })
+                Spacer(Modifier.width(8.dp))
+                Text("Estampar coordenada e data nas fotos da câmera")
+            }
+            Text("Adiciona faixa discreta na base da foto com UTM/LatLon, datum, altitude e data, preservando o EXIF.", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+
             SectionTitle("Mapas e cache")
             Text("Limite do cache offline: ${s.cacheLimitMb} MB")
             Slider(s.cacheLimitMb.toFloat(), { v -> st.update { it.copy(cacheLimitMb = (v / 256).toInt() * 256) } }, valueRange = 256f..8192f)
@@ -338,6 +350,84 @@ fun SettingsScreen(vm: MainViewModel) {
             Text("Pasta: Android/data/br.geomaps.app/files/backups. Para guardar no Google Drive use Menu → Fazer backup.", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
             Gap(24)
         }
+    }
+}
+
+/** Seção "GNSS externo (NMEA)" das configurações: Bluetooth SPP ou TCP/IP NMEA. */
+@Composable
+fun ExternalGnssSettings(vm: MainViewModel, s: Settings) {
+    val ctx = LocalContext.current
+    val gnssStatus by vm.app.externalGnss.status.collectAsStateWithLifecycle()
+    val gnssConnected by vm.app.externalGnss.connected.collectAsStateWithLifecycle()
+    var btDevices by remember { mutableStateOf(br.geomaps.location.ExternalGnss.pairedDevices(ctx)) }
+    var tcpHost by remember(s.gnssTcpHost) { mutableStateOf(s.gnssTcpHost) }
+    var tcpPort by remember(s.gnssTcpPort) { mutableStateOf(s.gnssTcpPort.toString()) }
+
+    val btPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            btDevices = br.geomaps.location.ExternalGnss.pairedDevices(ctx)
+            vm.app.applyExternalGnssSettings()
+        } else {
+            vm.toast("Permissão Bluetooth recusada")
+        }
+    }
+
+    SectionTitle("Receptor GNSS externo (NMEA 0183)")
+    Text("Conecta receptores RTK/DGPS via Bluetooth (SPP) ou TCP/IP NMEA. Se o sinal cair, volta automaticamente para o GPS interno.", style = MaterialTheme.typography.bodySmall)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 6.dp)) {
+        FilterChip(s.gnssMode == "internal", { vm.saveExternalGnss("internal", s.gnssBtAddress, s.gnssBtName, tcpHost, tcpPort.toIntOrNull() ?: 10110) }, label = { Text("GPS interno") })
+        FilterChip(s.gnssMode == "bt", {
+            if (Build.VERSION.SDK_INT >= 31 && !br.geomaps.location.ExternalGnss.hasBtPermission(ctx)) {
+                btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                btDevices = br.geomaps.location.ExternalGnss.pairedDevices(ctx)
+            }
+            vm.saveExternalGnss("bt", s.gnssBtAddress, s.gnssBtName, tcpHost, tcpPort.toIntOrNull() ?: 10110)
+        }, label = { Text("Bluetooth SPP") })
+        FilterChip(s.gnssMode == "tcp", {
+            vm.saveExternalGnss("tcp", s.gnssBtAddress, s.gnssBtName, tcpHost, tcpPort.toIntOrNull() ?: 10110)
+        }, label = { Text("TCP/IP NMEA") })
+    }
+    if (s.gnssMode != "internal") {
+        Text(
+            "Status: $gnssStatus",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (gnssConnected) Color(0xFF2E7D32) else MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.padding(vertical = 4.dp),
+        )
+    }
+    if (s.gnssMode == "bt") {
+        if (Build.VERSION.SDK_INT >= 31 && !br.geomaps.location.ExternalGnss.hasBtPermission(ctx)) {
+            OutlinedButton(onClick = { btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) }) { Text("Autorizar Bluetooth") }
+        } else {
+            if (btDevices.isEmpty()) {
+                Text("Nenhum aparelho Bluetooth pareado. Pareie o receptor GNSS nas configurações do Android.", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+            } else {
+                for ((name, addr) in btDevices) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { vm.saveExternalGnss("bt", addr, name, tcpHost, tcpPort.toIntOrNull() ?: 10110) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(s.gnssBtAddress == addr, { vm.saveExternalGnss("bt", addr, name, tcpHost, tcpPort.toIntOrNull() ?: 10110) })
+                        Column {
+                            Text(name, fontWeight = FontWeight.Medium)
+                            Text(addr, style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                        }
+                    }
+                }
+            }
+            TextButton(onClick = { btDevices = br.geomaps.location.ExternalGnss.pairedDevices(ctx) }) { Text("Atualizar lista pareada") }
+        }
+    }
+    if (s.gnssMode == "tcp") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(tcpHost, { tcpHost = it }, label = { Text("Host / IP") }, placeholder = { Text("192.168.4.1") }, singleLine = true, modifier = Modifier.weight(2f))
+            NumField("Porta", tcpPort, Modifier.weight(1f)) { tcpPort = it }
+        }
+        Button(
+            onClick = { vm.saveExternalGnss("tcp", s.gnssBtAddress, s.gnssBtName, tcpHost, tcpPort.toIntOrNull() ?: 10110) },
+            modifier = Modifier.padding(top = 6.dp),
+        ) { Text("Conectar TCP NMEA") }
     }
 }
 
@@ -425,7 +515,11 @@ fun OfflineScreen(vm: MainViewModel) {
                                 style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                    TextButton(onClick = { vm.map.fit(listOf(br.geomaps.core.Coord(a.minLat, a.minLon), br.geomaps.core.Coord(a.maxLat, a.maxLon))); vm.screen.value = Screen.NONE }) { Text("Ver") }
+                    if (p != null) {
+                        TextButton(onClick = { vm.offline.cancel(a.id) }) { Text("Parar") }
+                    } else {
+                        TextButton(onClick = { vm.map.fit(listOf(br.geomaps.core.Coord(a.minLat, a.minLon), br.geomaps.core.Coord(a.maxLat, a.maxLon))); vm.screen.value = Screen.NONE }) { Text("Ver") }
+                    }
                     IconButton(onClick = {
                         vm.dialog.value = Dialog.Confirm("Excluir área offline", "Apagar \"${a.name}\"?") { vm.offline.delete(a) { vm.applyBase() } }
                     }) { Icon(Icons.Default.Delete, "Excluir") }
@@ -436,19 +530,148 @@ fun OfflineScreen(vm: MainViewModel) {
     }
 }
 
+// ====================================================================== Camadas personalizadas (XYZ / WMS / MBTiles)
+
+@Composable
+fun CustomLayersScreen(vm: MainViewModel) {
+    val sources by vm.customSources.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    var showAdd by remember { mutableStateOf(false) }
+    var mbTilesAsOverlay by remember { mutableStateOf(true) }
+    val pickMbTiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.importMbTiles(uri, asOverlay = mbTilesAsOverlay)
+    }
+
+    FullScreen("Camadas personalizadas", { vm.screen.value = Screen.NONE }, actions = {
+        IconButton(onClick = { showAdd = true }) { Icon(Icons.Default.Add, "Nova camada", tint = Color.White) }
+    }) {
+        Column(Modifier.padding(12.dp)) {
+            Text("Adicione camadas WMS, XYZ (tiles) ou ortomosaicos/mapas locais em MBTiles como mapa base ou sobreposição com transparência.",
+                style = MaterialTheme.typography.bodySmall)
+            Gap(8)
+            ScrollRow {
+                Button(onClick = { showAdd = true }) { Text("+ XYZ / WMS") }
+                OutlinedButton(onClick = { mbTilesAsOverlay = true; pickMbTiles.launch(arrayOf("*/*")) }) { Text("Importar MBTiles (sobreposição)") }
+                OutlinedButton(onClick = { mbTilesAsOverlay = false; pickMbTiles.launch(arrayOf("*/*")) }) { Text("MBTiles (base)") }
+            }
+        }
+        HorizontalDivider()
+        if (sources.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text("Nenhuma camada personalizada adicionada ainda.", color = Color.Gray)
+            }
+        } else {
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(sources, key = { it.id }) { src ->
+                    val isBaseSelected = !src.overlay && settings.baseMap == "custom_${src.id}"
+                    val isOverlayOn = src.overlay && src.id in settings.activeOverlays
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (src.overlay) {
+                                Switch(checked = isOverlayOn, onCheckedChange = { vm.toggleOverlay(src.id, it) })
+                            } else {
+                                RadioButton(selected = isBaseSelected, onClick = { vm.setBase("custom_${src.id}"); vm.toast("Mapa base: ${src.name}") })
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(src.name, fontWeight = FontWeight.SemiBold)
+                                val role = if (src.overlay) "Sobreposição" else "Mapa base"
+                                Text("${src.type.uppercase()} · $role · zoom ${src.minZoom}–${src.maxZoom}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                            }
+                            if (src.type.equals("mbtiles", true)) {
+                                TextButton(onClick = { vm.zoomToMbTiles(src) }) { Text("Ver") }
+                            }
+                            IconButton(onClick = {
+                                vm.dialog.value = Dialog.Confirm("Remover camada", "Excluir \"${src.name}\"?") { vm.deleteCustomSource(src) }
+                            }) { Icon(Icons.Default.Delete, "Excluir") }
+                        }
+                        if (src.overlay) {
+                            var op by remember(src.id, src.opacity) { mutableStateOf(src.opacity) }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Opacidade: ${(op * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(105.dp))
+                                Slider(
+                                    value = op,
+                                    onValueChange = { op = it },
+                                    onValueChangeFinished = { vm.setCustomOpacity(src, op) },
+                                    valueRange = 0.1f..1f,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+
+    if (showAdd) {
+        var name by remember { mutableStateOf("") }
+        var type by remember { mutableStateOf("xyz") }
+        var url by remember { mutableStateOf("") }
+        var layers by remember { mutableStateOf("") }
+        var maxZ by remember { mutableStateOf("19") }
+        var overlay by remember { mutableStateOf(true) }
+        var allowOffline by remember { mutableStateOf(false) }
+        FormDialog("Nova camada XYZ / WMS", { showAdd = false }, "Salvar", onConfirm = {
+            if (name.isBlank() || url.isBlank()) {
+                vm.toast("Informe nome e URL")
+            } else if (type == "wms" && layers.isBlank() && !url.contains("{bbox-epsg-3857}", true)) {
+                vm.toast("Informe o nome da camada (LAYERS) do WMS")
+            } else {
+                vm.saveCustomSource(
+                    Db.CustomSource(
+                        name = name.trim(),
+                        type = type,
+                        url = url.trim(),
+                        layers = layers.trim(),
+                        maxZoom = (maxZ.toIntOrNull() ?: 19).coerceIn(1, 22),
+                        overlay = overlay,
+                        opacity = if (overlay) 0.75f else 1f,
+                        allowOffline = allowOffline,
+                    ),
+                )
+                showAdd = false
+            }
+        }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(type == "xyz", { type = "xyz" }, label = { Text("XYZ Tiles") })
+                FilterChip(type == "wms", { type = "wms" }, label = { Text("WMS (EPSG:3857)") })
+            }
+            OutlinedTextField(name, { name = it }, label = { Text("Nome") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                url, { url = it },
+                label = { Text(if (type == "wms") "URL base do WMS" else "URL do tile ({z}/{x}/{y})") },
+                placeholder = { Text(if (type == "wms") "https://servidor/geoserver/wms" else "https://servidor/tiles/{z}/{x}/{y}.png") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (type == "wms") {
+                OutlinedTextField(layers, { layers = it }, label = { Text("Camada (parâmetro LAYERS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            }
+            NumField("Zoom máximo", maxZ, Modifier.fillMaxWidth()) { maxZ = it }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(overlay, { overlay = it }); Spacer(Modifier.width(8.dp)); Text("Usar como sobreposição (acima do mapa base)")
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(allowOffline, { allowOffline = it }); Spacer(Modifier.width(8.dp)); Text("Permitir download offline")
+            }
+        }
+    }
+}
+
 // ====================================================================== Versões
 
 @Composable
 fun VersionsScreen(vm: MainViewModel) {
     val pid by vm.screenArg.collectAsStateWithLifecycle()
+    val tick by vm.versionsTick.collectAsStateWithLifecycle()
     var versions by remember { mutableStateOf(emptyList<Db.Version>()) }
-    var refresh by remember { mutableStateOf(0) }
-    LaunchedEffect(pid, refresh) {
+    LaunchedEffect(pid, tick) {
         versions = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { vm.app.db.versions(pid) }
     }
     val name = vm.projects.value.firstOrNull { it.id == pid }?.name ?: ""
     FullScreen("Versões: $name", { vm.screen.value = Screen.PROJECTS }, actions = {
-        TextButton(onClick = { vm.snapshot(pid, "Ponto de restauração manual"); refresh++ }) { Text("Salvar agora", color = Color.White) }
+        TextButton(onClick = { vm.snapshot(pid, "Ponto de restauração manual") }) { Text("Salvar agora", color = Color.White) }
     }) {
         Text("Pontos de restauração do projeto (mantidos os 30 mais recentes). Restaurar substitui os elementos atuais — uma cópia do estado atual é salva antes.",
             style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
@@ -460,9 +683,9 @@ fun VersionsScreen(vm: MainViewModel) {
                         Text(SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("pt", "BR")).format(v.created) + " · ${v.count} elemento(s)", style = MaterialTheme.typography.bodySmall)
                     }
                     TextButton(onClick = {
-                        vm.dialog.value = Dialog.Confirm("Restaurar versão", "Restaurar \"${v.label}\"?") { vm.restoreVersion(pid, v.id); refresh++ }
+                        vm.dialog.value = Dialog.Confirm("Restaurar versão", "Restaurar \"${v.label}\"?") { vm.restoreVersion(pid, v.id) }
                     }) { Text("Restaurar") }
-                    IconButton(onClick = { vm.io { vm.app.db.deleteVersion(v.id) }; refresh++ }) { Icon(Icons.Default.Delete, "Excluir") }
+                    IconButton(onClick = { vm.deleteVersion(v.id) }) { Icon(Icons.Default.Delete, "Excluir") }
                 }
                 HorizontalDivider()
             }

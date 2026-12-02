@@ -84,6 +84,41 @@ object BaseMaps {
 
     fun googleTiles(session: String, key: String) = listOf("https://tile.googleapis.com/v1/2dtiles/{z}/{x}/{y}?session=$session&key=$key")
 
+    /** Converte uma fonte personalizada salva no banco (XYZ, WMS ou MBTiles) em BaseMap utilizável pelo MapLibre. */
+    fun fromCustomSource(s: br.geomaps.data.Db.CustomSource, tileServer: LocalTileServer): BaseMap {
+        val tileUrl = when (s.type.lowercase()) {
+            "mbtiles" -> tileServer.tileUrlTemplate(s.url)
+            "wms" -> buildWmsTileUrl(s.url, s.layers, s.tileSize)
+            else -> s.url
+        }
+        val group = when (s.type.lowercase()) {
+            "mbtiles" -> "MBTiles (offline)"
+            "wms" -> "Personalizadas (WMS)"
+            else -> "Personalizadas (XYZ)"
+        }
+        return BaseMap(
+            id = "custom_${s.id}",
+            name = s.name,
+            group = group,
+            tiles = listOf(tileUrl),
+            attribution = if (s.type.equals("mbtiles", true)) "MBTiles local" else "Fonte personalizada",
+            maxZoom = s.maxZoom.coerceIn(1, 22),
+            tileSize = s.tileSize.coerceIn(128, 512),
+            offline = s.allowOffline && !s.type.equals("mbtiles", true),
+            overlay = s.overlay,
+            opacity = s.opacity.coerceIn(0.05f, 1f),
+        )
+    }
+
+    /** Monta URL de tile WMS 1.1.1/1.3.0 usando o placeholder {bbox-epsg-3857} do MapLibre. */
+    fun buildWmsTileUrl(baseUrl: String, layers: String, tileSize: Int = 256): String {
+        val u = baseUrl.trim()
+        if (u.contains("{bbox-epsg-3857}", true)) return u
+        val sep = if (u.contains('?')) (if (u.endsWith('?') || u.endsWith('&')) "" else "&") else "?"
+        val l = java.net.URLEncoder.encode(layers.trim(), "UTF-8")
+        return "${u}${sep}SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&FORMAT=image/png&TRANSPARENT=true&SRS=EPSG:3857&STYLES=&WIDTH=$tileSize&HEIGHT=$tileSize&LAYERS=$l&BBOX={bbox-epsg-3857}"
+    }
+
     /** Monta o JSON de estilo para bases raster (+ sobreposições e áreas offline). */
     fun rasterStyle(
         base: BaseMap, tiles: List<String>, overlays: List<BaseMap>, offlineLayers: List<OfflineRasterLayer>, glyphs: String,

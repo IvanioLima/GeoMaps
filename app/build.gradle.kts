@@ -1,4 +1,5 @@
 import java.util.Base64
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -6,13 +7,27 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// Keystore fixa (texto base64 versionado) para que todas as compilações tenham a mesma
-// assinatura: assim o APK novo instala por cima do antigo sem perder os dados.
-val keystoreB64 = file("geomaps.keystore.b64")
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun secret(envName: String, propName: String, fallback: String): String =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+        ?: fallback
+
+// Keystore fixa: prioriza segredo de ambiente/local.properties e cai para o arquivo base64 versionado
+// para manter compatibilidade com o CI atual sem quebrar atualizações por cima do APK anterior.
 val keystoreFile = layout.buildDirectory.file("keystore/geomaps.keystore").get().asFile
-if (keystoreB64.exists() && !keystoreFile.exists()) {
-    keystoreFile.parentFile.mkdirs()
-    keystoreFile.writeBytes(Base64.getMimeDecoder().decode(keystoreB64.readText()))
+val keystoreB64Env = System.getenv("GEOMAPS_KEYSTORE_B64")?.takeIf { it.isNotBlank() }
+    ?: localProps.getProperty("geomaps.keystore.b64")?.takeIf { it.isNotBlank() }
+val keystoreB64File = file("geomaps.keystore.b64")
+if (!keystoreFile.exists()) {
+    val rawB64 = keystoreB64Env ?: keystoreB64File.takeIf { it.exists() }?.readText()
+    if (!rawB64.isNullOrBlank()) {
+        keystoreFile.parentFile.mkdirs()
+        keystoreFile.writeBytes(Base64.getMimeDecoder().decode(rawB64))
+    }
 }
 
 // Recursos binários (ícone) guardados como texto base64 em app/binres → gerados em build/generated/binres
@@ -25,6 +40,11 @@ binresDir.walkTopDown().filter { it.isFile && it.name.endsWith(".b64") }.forEach
         out.writeBytes(Base64.getMimeDecoder().decode(src.readText()))
     }
 }
+
+val defaultGoogleKey = secret("GEOMAPS_GOOGLE_KEY", "geomaps.google.key", "AIzaSyDnHzUpFxFUo-JFzdEUy3S1VPruYY15ZpY")
+val ksStorePass = secret("GEOMAPS_STORE_PASS", "geomaps.store.password", "geomaps123")
+val ksAlias = secret("GEOMAPS_KEY_ALIAS", "geomaps.key.alias", "geomaps")
+val ksKeyPass = secret("GEOMAPS_KEY_PASS", "geomaps.key.password", "geomaps123")
 
 android {
     sourceSets["main"].res.srcDir(File(binresOut, "res"))
@@ -41,14 +61,15 @@ android {
         val run = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
         versionCode = run ?: 2
         versionName = if (run != null) appVersion else "$appVersion-local"
+        buildConfigField("String", "DEFAULT_GOOGLE_KEY", "\"${defaultGoogleKey.replace("\"", "\\\"")}\"")
     }
 
     signingConfigs {
         create("geomaps") {
             storeFile = keystoreFile
-            storePassword = "geomaps123"
-            keyAlias = "geomaps"
-            keyPassword = "geomaps123"
+            storePassword = ksStorePass
+            keyAlias = ksAlias
+            keyPassword = ksKeyPass
         }
     }
 

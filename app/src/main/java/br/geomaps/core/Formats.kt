@@ -9,6 +9,28 @@ enum class ExportFormat(val label: String, val ext: String, val mime: String) {
     GPKG("GeoPackage", "gpkg", "application/geopackage+sqlite3"),
     CSV("CSV (pontos)", "csv", "text/csv"),
     DXF("DXF (CAD, em UTM)", "dxf", "application/dxf"),
+    PDF("Relatório PDF (mapa, tabelas e fotos)", "pdf", "application/pdf"),
+}
+
+/** Opções de filtragem e formatação na exportação. */
+data class ExportOptions(
+    val types: Set<GeomType> = GeomType.entries.toSet(),
+    val category: String? = null,
+    val folder: String? = null,
+    /** Exportar em UTM (Shapefile e GeoPackage) no fuso fixo ou do centróide. */
+    val useUtm: Boolean = false,
+    /** Gravar cota Z (PointZ/PolyLineZ/PolygonZ) no Shapefile. */
+    val includeZ: Boolean = true,
+    /** Redimensionamento de fotos no KMZ: null = original, > 0 = lado máximo em px, 0 = omitir fotos. */
+    val kmzPhotoMaxPx: Int? = null,
+    /** Altura do texto (m) no DXF. */
+    val dxfTextHeight: Double = 2.0,
+) {
+    fun filter(list: List<GeoFeature>): List<GeoFeature> = list.filter { f ->
+        f.type in types &&
+            (category == null || f.category == category) &&
+            (folder == null || f.folder == folder)
+    }
 }
 
 object Formats {

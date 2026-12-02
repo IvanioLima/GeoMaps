@@ -99,14 +99,21 @@ fun DrawBar(vm: MainViewModel, m: Mode.Draw, s: Settings) {
     BarCard {
         val poly = m.type == GeomType.POLYGON
         Text(if (poly) "Nova área" else "Nova trilha", fontWeight = FontWeight.Bold)
-        val len = GeoMath.length(if (poly && m.pts.size >= 3) m.pts + m.pts.first() else m.pts)
-        var info = "${m.pts.size} vértices · ${if (poly) "perímetro" else "comprimento"} ${CoordFormat.distance(len, s.useKm)}"
-        if (poly && m.pts.size >= 3) info += " · área " + CoordFormat.area(GeoMath.area(Geom.Poly.of(m.pts), s.fixedZone, if (s.fixedZone != null) s.fixedSouth else null), s.useKm)
+        val info = remember(m.pts, poly, s.useKm, s.fixedZone, s.fixedSouth) {
+            val len = GeoMath.length(if (poly && m.pts.size >= 3) m.pts + m.pts.first() else m.pts)
+            var t = "${m.pts.size} vértices · ${if (poly) "perímetro" else "comprimento"} ${CoordFormat.distance(len, s.useKm)}"
+            if (poly && m.pts.size >= 3) t += " · área " + CoordFormat.area(GeoMath.area(Geom.Poly.of(m.pts), s.fixedZone, if (s.fixedZone != null) s.fixedSouth else null), s.useKm)
+            t
+        }
         Text(info, style = MaterialTheme.typography.bodySmall)
         Gap(6)
         ScrollRow {
             AssistChip(onClick = { vm.drawAddCenter() }, label = { Text("+ Centro") })
             AssistChip(onClick = { vm.dialog.value = Dialog.CoordInput("draw") }, label = { Text("Coordenada") })
+            AssistChip(onClick = {
+                val origin = m.pts.lastOrNull()
+                vm.openBearingOffset("draw", origin, if (origin != null) "Último vértice" else null)
+            }, label = { Text("Rumo/Dist.") })
             AssistChip(onClick = { vm.drawUndo() }, label = { Text("Desfazer vértice") })
             TextButton(onClick = { vm.cancelMode() }) { Text("Cancelar") }
             Button(onClick = { vm.finishDraw() }) { Text("Concluir") }
@@ -138,6 +145,10 @@ fun EditBar(vm: MainViewModel, m: Mode.EditVertices) {
             if (m.isPoint || m.tool != VertexTool.DELETE) {
                 AssistChip(onClick = { vm.drawAddCenter() }, label = { Text("+ Centro") })
                 AssistChip(onClick = { vm.dialog.value = Dialog.CoordInput("vertex") }, label = { Text("Coordenada") })
+                AssistChip(onClick = {
+                    val origin = m.selected.singleOrNull()?.let { m.pts.getOrNull(it) } ?: m.pts.lastOrNull()
+                    vm.openBearingOffset("vertex", origin, if (origin != null) "Vértice atual" else null)
+                }, label = { Text("Rumo/Dist.") })
             }
             AssistChip(onClick = { vm.vertexUndo() }, label = { Text("Desfazer") }, enabled = m.history.isNotEmpty())
             if (!m.isPoint && vm.editPartCount(m) > 1) AssistChip(onClick = { vm.editNextPart() }, label = { Text("Próx. segmento") })
@@ -288,7 +299,7 @@ fun NavPanel(vm: MainViewModel, n: NavState, fix: Fix?, heading: Float?, s: Sett
                 }
                 is NavState.FollowTrack -> {
                     val near = fix?.let { GeoMath.nearestOnLine(Coord(it.lat, it.lon), n.line) }
-                    val total = n.line.sumOf { GeoMath.length(it) }
+                    val total = remember(n.line) { n.line.sumOf { GeoMath.length(it) } }
                     Column(Modifier.weight(1f)) {
                         Text("Seguindo: ${n.name}", color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (near == null) Text("Aguardando GPS…", color = Color.White)
@@ -314,6 +325,7 @@ fun copyToClipboard(ctx: Context, label: String, value: String) {
 fun FeatureSheet(vm: MainViewModel, f: GeoFeature, s: Settings) {
     val ctx = LocalContext.current
     val maxH = (LocalConfiguration.current.screenHeightDp * 0.45f).dp
+    val fix by vm.fix.collectAsStateWithLifecycle()
     BarCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -333,28 +345,33 @@ fun FeatureSheet(vm: MainViewModel, f: GeoFeature, s: Settings) {
                     copyToClipboard(ctx, "Descrição", desc); vm.toast("Descrição copiada")
                 }.padding(bottom = 6.dp))
             }
-            val info = ArrayList<Pair<String, String>>()
-            when (val g = f.geom) {
-                is Geom.Pt -> {
-                    info += "Coordenada" to CoordFormat.format(g.c.lat, g.c.lon, s.coordPrefs)
-                    if (s.coordSystem != br.geomaps.core.CoordSystem.DD) info += "Lat, Lon" to CoordFormat.dd(g.c.lat, g.c.lon)
-                    g.c.ele?.let { info += "Altitude" to "%.2f m".format(Locale.US, it) }
-                    g.c.time?.let { info += "Data" to SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("pt", "BR")).format(it) }
-                    vm.fix.value?.let { fx -> info += "Distância daqui" to CoordFormat.distance(GeoMath.distance(fx.lat, fx.lon, g.c.lat, g.c.lon), s.useKm) }
+            val baseInfo = remember(f.id, f.geom, s.coordPrefs, s.useKm) {
+                val list = ArrayList<Pair<String, String>>()
+                when (val g = f.geom) {
+                    is Geom.Pt -> {
+                        list += "Coordenada" to CoordFormat.format(g.c.lat, g.c.lon, s.coordPrefs)
+                        if (s.coordSystem != br.geomaps.core.CoordSystem.DD) list += "Lat, Lon" to CoordFormat.dd(g.c.lat, g.c.lon)
+                        g.c.ele?.let { list += "Altitude" to "%.2f m".format(Locale.US, it) }
+                        g.c.time?.let { list += "Data" to SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale("pt", "BR")).format(it) }
+                    }
+                    is Geom.Line -> {
+                        list += "Comprimento" to CoordFormat.distance(GeoMath.length(g), s.useKm)
+                        list += "Vértices" to g.allCoords().size.toString() + if (g.parts.size > 1) " em ${g.parts.size} segmentos" else ""
+                        val st = Stats.track(g.parts)
+                        st.duration?.let { list += "Duração" to CoordFormat.duration(it) }
+                        if (st.maxEle != null) list += "Altitude mín./máx." to "%.0f / %.0f m".format(Locale.US, st.minEle, st.maxEle)
+                    }
+                    is Geom.Poly -> {
+                        list += "Área" to CoordFormat.area(GeoMath.area(g, s.fixedZone, if (s.fixedZone != null) s.fixedSouth else null), s.useKm)
+                        list += "Perímetro" to CoordFormat.distance(GeoMath.perimeter(g), s.useKm)
+                        list += "Vértices" to g.allCoords().size.toString()
+                    }
                 }
-                is Geom.Line -> {
-                    info += "Comprimento" to CoordFormat.distance(GeoMath.length(g), s.useKm)
-                    info += "Vértices" to g.allCoords().size.toString() + if (g.parts.size > 1) " em ${g.parts.size} segmentos" else ""
-                    val st = Stats.track(g.parts)
-                    st.duration?.let { info += "Duração" to CoordFormat.duration(it) }
-                    if (st.maxEle != null) info += "Altitude mín./máx." to "%.0f / %.0f m".format(Locale.US, st.minEle, st.maxEle)
-                }
-                is Geom.Poly -> {
-                    info += "Área" to CoordFormat.area(GeoMath.area(g, s.fixedZone, if (s.fixedZone != null) s.fixedSouth else null), s.useKm)
-                    info += "Perímetro" to CoordFormat.distance(GeoMath.perimeter(g), s.useKm)
-                    info += "Vértices" to g.allCoords().size.toString()
-                }
+                list
             }
+            val info = if (f.geom is Geom.Pt && fix != null) {
+                baseInfo + ("Distância daqui" to CoordFormat.distance(GeoMath.distance(fix!!.lat, fix!!.lon, f.geom.c.lat, f.geom.c.lon), s.useKm))
+            } else baseInfo
             AttrTable("Informações", info, ctx, vm)
             if (attrs.isNotEmpty()) {
                 Gap(8)
@@ -363,7 +380,7 @@ fun FeatureSheet(vm: MainViewModel, f: GeoFeature, s: Settings) {
             if (f.photos.isNotEmpty()) {
                 Gap(4)
                 ScrollRow {
-                    for (p in f.photos) PhotoThumb(vm.app.media.photoFile(p)) { vm.dialog.value = Dialog.Photo(p) }
+                    for (p in f.photos) PhotoThumb(vm.app.media.photoFile(p)) { vm.dialog.value = Dialog.Photo(p, f.name) }
                 }
             }
             Text("Toque num valor para copiar", style = MaterialTheme.typography.labelSmall, color = Color.Gray, modifier = Modifier.padding(top = 4.dp))
@@ -375,8 +392,12 @@ fun FeatureSheet(vm: MainViewModel, f: GeoFeature, s: Settings) {
             }, label = { Text("Editar") })
             AssistChip(onClick = { vm.startEditVertices(f.id) }, label = { Text(if (f.type == GeomType.POINT) "Mover" else "Vértices") })
             AssistChip(onClick = { vm.zoomTo(f) }, label = { Text("Zoom") })
-            if (f.type == GeomType.POINT) AssistChip(onClick = { vm.goTo(f) }, label = { Text("Ir até") })
+            if (f.type == GeomType.POINT) {
+                AssistChip(onClick = { vm.goTo(f) }, label = { Text("Ir até") })
+                AssistChip(onClick = { vm.openBearingOffset("waypoint", (f.geom as Geom.Pt).c, f.name) }, label = { Text("Irradiar") })
+            }
             if (f.type != GeomType.POINT) AssistChip(onClick = { vm.showProfile(f.id) }, label = { Text("Perfil") })
+            AssistChip(onClick = { vm.dialog.value = Dialog.ApplyDem(f.id, null, f.name) }, label = { Text("Altitude MDE") })
             if (f.type == GeomType.LINE) {
                 AssistChip(onClick = { vm.followTrack(f) }, label = { Text("Seguir") })
                 AssistChip(onClick = { vm.startMergeSelect(listOf(f.id)) }, label = { Text("Mesclar") })
@@ -446,7 +467,7 @@ fun ProfilePanel(vm: MainViewModel, p: ProfileState, s: Settings) {
         }
         val minE = prof.ele.minOrNull() ?: 0.0
         val maxE = prof.ele.maxOrNull() ?: 0.0
-        val (up, down) = Stats.ascentDescent(prof.ele.toList(), if (p.useDem) 2.0 else 4.0)
+        val (up, down) = remember(prof, p.useDem) { Stats.ascentDescent(prof.ele.toList(), if (p.useDem) 2.0 else 4.0) }
         val hi = p.highlight
         Text(
             if (hi != null) "Distância ${CoordFormat.distance(prof.dist[hi], s.useKm)} · altitude %.1f m".format(Locale.US, prof.ele[hi])
@@ -506,6 +527,8 @@ fun ProfilePanel(vm: MainViewModel, p: ProfileState, s: Settings) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BaseMapSheet(vm: MainViewModel, s: Settings, onClose: () -> Unit) {
+    val custom by vm.customSources.collectAsStateWithLifecycle()
+    val overlays = custom.filter { it.overlay }
     ModalBottomSheet(onDismissRequest = onClose) {
         Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState())) {
             Text("Mapa base", style = MaterialTheme.typography.titleLarge)
@@ -522,11 +545,25 @@ fun BaseMapSheet(vm: MainViewModel, s: Settings, onClose: () -> Unit) {
                     }
                 }
             }
+            if (overlays.isNotEmpty()) {
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Text("Sobreposições", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                for (o in overlays) {
+                    val on = o.id in s.activeOverlays
+                    Row(
+                        Modifier.fillMaxWidth().clickable { vm.toggleOverlay(o.id, !on) }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.Checkbox(checked = on, onCheckedChange = { vm.toggleOverlay(o.id, it) })
+                        Text("${o.name} (${o.type.uppercase()} · ${(o.opacity * 100).toInt()}%)", Modifier.weight(1f))
+                    }
+                }
+            }
             Gap(8)
-            OutlinedButton(onClick = { onClose(); vm.screen.value = Screen.OFFLINE }) { Text("Mapas offline") }
+            ScrollRow {
+                OutlinedButton(onClick = { onClose(); vm.screen.value = Screen.OFFLINE }) { Text("Mapas offline") }
+                OutlinedButton(onClick = { onClose(); vm.screen.value = Screen.CUSTOM_LAYERS }) { Text("Camadas / MBTiles") }
+            }
         }
     }
 }
-
-@Suppress("unused")
-private fun fileOf(vm: MainViewModel, p: String): File = vm.app.media.photoFile(p)

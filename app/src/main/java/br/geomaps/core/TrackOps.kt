@@ -146,6 +146,42 @@ object TrackOps {
     fun insertVertex(c: List<Coord>, index: Int, p: Coord) = c.toMutableList().also { it.add(index.coerceIn(0, c.size), p) }
     fun moveVertex(c: List<Coord>, index: Int, p: Coord) = c.toMutableList().also { it[index] = p.copy(time = c[index].time) }
     fun deleteVertices(c: List<Coord>, indices: Set<Int>) = c.filterIndexed { i, _ -> i !in indices }
+
+    /**
+     * Aplica altitudes obtidas de um modelo digital de elevação ([sampler]) a todos os vértices da geometria.
+     * Se [overwrite] for false, preenche apenas vértices cuja altitude esteja ausente.
+     * Retorna a nova geometria e a quantidade de vértices atualizados.
+     */
+    fun applyElevation(g: Geom, overwrite: Boolean, sampler: (Double, Double) -> Double?): Pair<Geom, Int> {
+        var updated = 0
+        fun mapCoord(c: Coord): Coord {
+            if (!overwrite && c.ele != null) return c
+            val e = sampler(c.lat, c.lon) ?: return c
+            updated++
+            return c.copy(ele = e)
+        }
+        val ng: Geom = when (g) {
+            is Geom.Pt -> Geom.Pt(mapCoord(g.c))
+            is Geom.Line -> Geom.Line(g.parts.map { p -> p.map(::mapCoord) })
+            is Geom.Poly -> Geom.Poly(g.polys.map { poly -> poly.map { ring -> ring.map(::mapCoord) } })
+        }
+        return ng to updated
+    }
+
+    /**
+     * Calcula uma coordenada irradiada a partir de [origin] por azimute verdadeiro ([bearingDeg], 0..360°)
+     * e distância horizontal ([distanceM] em metros), somando opcionalmente [deltaEleM] à altitude de origem.
+     */
+    fun irradiate(origin: Coord, bearingDeg: Double, distanceM: Double, deltaEleM: Double? = null): Coord {
+        val (lat, lon) = GeoMath.destination(origin.lat, origin.lon, bearingDeg, distanceM)
+        val ele = when {
+            origin.ele != null && deltaEleM != null -> origin.ele + deltaEleM
+            origin.ele != null -> origin.ele
+            deltaEleM != null -> deltaEleM
+            else -> null
+        }
+        return Coord(lat, lon, ele)
+    }
 }
 
 /** Estatísticas de trilha. */

@@ -223,6 +223,7 @@ fun MainScreen(vm: MainViewModel) {
                     item(Icons.AutoMirrored.Filled.List, "Lista e busca de elementos") { vm.screen.value = Screen.LIST }
                     item(Icons.Default.FolderOpen, "Importar arquivo") { openImport(null) }
                     item(Icons.Default.CloudDownload, "Mapas offline e MDE") { vm.screen.value = Screen.OFFLINE }
+                    item(Icons.Default.Layers, "Camadas personalizadas / MBTiles") { vm.screen.value = Screen.CUSTOM_LAYERS }
                     HorizontalDivider(Modifier.padding(vertical = 8.dp))
                     item(Icons.Default.Straighten, "Medir distância e área") { vm.startMeasure() }
                     item(Icons.Default.Brush, "Desenho à mão livre") { vm.selectedId.value = null; vm.mode.value = Mode.Freehand }
@@ -355,6 +356,7 @@ fun MainScreen(vm: MainViewModel) {
                 Screen.OFFLINE -> OfflineScreen(vm)
                 Screen.VERSIONS -> VersionsScreen(vm)
                 Screen.FORM -> FormScreen(vm)
+                Screen.CUSTOM_LAYERS -> CustomLayersScreen(vm)
                 Screen.ABOUT -> AboutScreen(vm)
             }
         }
@@ -453,6 +455,9 @@ private fun PlusButton(vm: MainViewModel, recording: Boolean) {
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuItem(text = { Text("Criar waypoint") }, leadingIcon = { Icon(Icons.Default.Place, null) }, onClick = { open = false; vm.newWaypoint() })
+            DropdownMenuItem(text = { Text("Waypoint com média GPS") }, leadingIcon = { Icon(Icons.Default.MyLocation, null) }, onClick = { open = false; vm.dialog.value = Dialog.AverageWaypoint() })
+            DropdownMenuItem(text = { Text("Ponto por rumo e distância") }, leadingIcon = { Icon(Icons.Default.NearMe, null) }, onClick = { open = false; vm.openBearingOffset("waypoint") })
+            HorizontalDivider()
             DropdownMenuItem(text = { Text("Criar trilha (manual)") }, leadingIcon = { Icon(Icons.Default.Route, null) }, onClick = { open = false; vm.startDraw(GeomType.LINE) })
             DropdownMenuItem(
                 text = { Text(if (recording) "Gravação em andamento" else "Gravar trilha com o GPS") },
@@ -516,24 +521,35 @@ private fun FreehandOverlay(vm: MainViewModel) {
                         val snapStrokes = strokes.toList()
                         val cam = vm.map.camera.value
                         val fx = vm.fix.value
+                        val density = ctx.resources.displayMetrics.density
                         vm.map.snapshot { bmp ->
-                            val out = bmp.copy(Bitmap.Config.ARGB_8888, true)
-                            val cv = android.graphics.Canvas(out)
-                            val density = ctx.resources.displayMetrics.density
-                            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                                style = android.graphics.Paint.Style.STROKE
-                                strokeWidth = 4 * density; strokeCap = android.graphics.Paint.Cap.ROUND
-                                strokeJoin = android.graphics.Paint.Join.ROUND
+                            vm.io("Gerando imagem…") {
+                                val out = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                                bmp.recycle()
+                                try {
+                                    val cv = android.graphics.Canvas(out)
+                                    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                                        style = android.graphics.Paint.Style.STROKE
+                                        strokeWidth = 4 * density; strokeCap = android.graphics.Paint.Cap.ROUND
+                                        strokeJoin = android.graphics.Paint.Join.ROUND
+                                    }
+                                    for ((s, c) in snapStrokes) {
+                                        if (s.size < 2) continue
+                                        paint.color = c
+                                        val p = android.graphics.Path().apply { moveTo(s[0].x, s[0].y); s.drop(1).forEach { lineTo(it.x, it.y) } }
+                                        cv.drawPath(p, paint)
+                                    }
+                                    // Mantém na imagem a coordenada e a escala do canto superior direito da tela
+                                    drawCoordAndScale(cv, out.width, density, fx, cam, vm.settings.value)
+                                    val (f, savedToGallery) = saveImageOnIo(vm, out)
+                                    withContext(Dispatchers.Main) {
+                                        vm.toast(if (savedToGallery) "Imagem salva em Imagens/GeoMaps" else "Imagem pronta para compartilhar")
+                                        ctx.startActivity(vm.shareIntent(f, "image/png").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    }
+                                } finally {
+                                    out.recycle()
+                                }
                             }
-                            for ((s, c) in snapStrokes) {
-                                if (s.size < 2) continue
-                                paint.color = c
-                                val p = android.graphics.Path().apply { moveTo(s[0].x, s[0].y); s.drop(1).forEach { lineTo(it.x, it.y) } }
-                                cv.drawPath(p, paint)
-                            }
-                            // Mantém na imagem a coordenada e a escala do canto superior direito da tela
-                            drawCoordAndScale(cv, out.width, density, fx, cam, vm.settings.value)
-                            saveAndShareImage(vm, out)
                         }
                     }) { Text("Exportar imagem") }
                     TextButton(onClick = { vm.cancelMode() }) { Text("Fechar") }
@@ -594,9 +610,10 @@ private fun drawCoordAndScale(cv: android.graphics.Canvas, width: Int, d: Float,
     }
 }
 
-private fun saveAndShareImage(vm: MainViewModel, bmp: Bitmap) {
+private fun saveImageOnIo(vm: MainViewModel, bmp: Bitmap): Pair<File, Boolean> {
     val ctx = vm.app
     val name = "geomaps_esboco_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis()) + ".png"
+    var savedGallery = false
     runCatching {
         if (Build.VERSION.SDK_INT >= 29) {
             val cv = ContentValues().apply {
@@ -605,12 +622,14 @@ private fun saveAndShareImage(vm: MainViewModel, bmp: Bitmap) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/GeoMaps")
             }
             ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)?.let { uri ->
-                ctx.contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                ctx.contentResolver.openOutputStream(uri)?.use {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    savedGallery = true
+                }
             }
         }
     }
     val f = File(File(ctx.cacheDir, "share").apply { mkdirs() }, name)
     f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-    vm.toast("Imagem salva em Imagens/GeoMaps")
-    ctx.startActivity(vm.shareIntent(f, "image/png").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    return f to savedGallery
 }

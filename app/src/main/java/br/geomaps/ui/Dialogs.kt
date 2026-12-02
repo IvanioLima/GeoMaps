@@ -226,6 +226,14 @@ fun CoordEditor(initial: Coord, settings: Settings, onChange: (Coord?) -> Unit) 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun IconPicker(vm: MainViewModel, icon: String, color: Int, onIcon: (String) -> Unit, onColor: (Int) -> Unit) {
+    var imported by remember { mutableStateOf<List<Pair<String, android.graphics.Bitmap?>>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        imported = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            vm.app.media.importedIcons().map { k ->
+                k to runCatching { vm.app.icons.bitmap(k, 0xFFFFFFFF.toInt(), 0.8f) }.getOrNull()
+            }
+        }
+    }
     Text("Ícone", style = MaterialTheme.typography.labelLarge)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         for (e in IconFactory.EMOJIS) {
@@ -236,8 +244,7 @@ fun IconPicker(vm: MainViewModel, icon: String, color: Int, onIcon: (String) -> 
                 contentAlignment = Alignment.Center,
             ) { Text(e, fontSize = 20.sp) }
         }
-        for (k in remember { vm.app.media.importedIcons() }) {
-            val bmp = remember(k) { runCatching { vm.app.icons.bitmap(k, 0xFFFFFFFF.toInt(), 0.8f) }.getOrNull() }
+        for ((k, bmp) in imported) {
             Box(
                 Modifier.size(40.dp).border(if (icon == k) 2.dp else 0.5.dp, if (icon == k) MaterialTheme.colorScheme.secondary else Color.LightGray, RoundedCornerShape(8.dp))
                     .clickable { onIcon(k) },
@@ -305,12 +312,13 @@ fun CategoryField(vm: MainViewModel, value: String, onChange: (String) -> Unit) 
 }
 
 @Composable
-fun PhotoEditor(vm: MainViewModel, photos: MutableList<String>, onExifCoord: ((Coord) -> Unit)?) {
+fun PhotoEditor(vm: MainViewModel, photos: MutableList<String>, label: String = "", onExifCoord: ((Coord) -> Unit)?) {
     val ctx = LocalContext.current
     var camFile by remember { mutableStateOf<java.io.File?>(null) }
+    var previewPhoto by remember { mutableStateOf<String?>(null) }
     val takePic = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val f = camFile
-        if (ok && f != null) vm.takeCameraPhoto(f) { name, _ -> photos.add(name) }
+        if (ok && f != null) vm.takeCameraPhoto(f, label) { name, _ -> photos.add(name) }
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.addPhoto(uri) { name, c ->
@@ -322,8 +330,8 @@ fun PhotoEditor(vm: MainViewModel, photos: MutableList<String>, onExifCoord: ((C
     ScrollRow {
         for (p in photos.toList()) {
             Box {
-                PhotoThumb(vm.app.media.photoFile(p), 64) { vm.dialog.value?.let { } }
-                IconButton(onClick = { photos.remove(p) }, modifier = Modifier.size(22.dp).align(Alignment.TopEnd).background(Color.White.copy(alpha = 0.8f), CircleShape)) {
+                PhotoThumb(vm.app.media.photoFile(p), 64) { previewPhoto = p }
+                IconButton(onClick = { photos.remove(p) }, modifier = Modifier.size(24.dp).align(Alignment.TopEnd).background(Color.White.copy(alpha = 0.85f), CircleShape)) {
                     Icon(Icons.Default.Close, "Remover", modifier = Modifier.size(14.dp))
                 }
             }
@@ -337,6 +345,28 @@ fun PhotoEditor(vm: MainViewModel, photos: MutableList<String>, onExifCoord: ((C
         OutlinedButton(onClick = { pick.launch(arrayOf("image/*")) }) { Text("Galeria") }
     }
     if (onExifCoord != null) Text("Fotos da galeria com GPS podem definir a posição do ponto", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+    previewPhoto?.let { p -> PhotoViewerDialog(vm, p, label) { previewPhoto = null } }
+}
+
+@Composable
+private fun PhotoViewerDialog(vm: MainViewModel, path: String, label: String, onClose: () -> Unit) {
+    val f = remember(path) { vm.app.media.photoFile(path) }
+    var bmp by remember(path) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(path) {
+        bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { vm.app.media.decodeSampled(f, 2048) }.getOrNull()
+        }
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize()) }
+            Row(Modifier.align(Alignment.TopEnd).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { vm.sharePhotoWithWatermark(path, label) }) { Text("Com coord.", color = Color(0xFFFFD180)) }
+                TextButton(onClick = { vm.app.startActivity(vm.shareIntent(f, "image/jpeg").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }) { Text("Compartilhar", color = Color.White) }
+                IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Fechar", tint = Color.White) }
+            }
+        }
+    }
 }
 
 @Composable
@@ -456,24 +486,15 @@ fun DialogHost(vm: MainViewModel, d: Dialog) {
         Dialog.FinishRecording -> FinishRecordingDialog(vm, settings)
         is Dialog.OfflineDownload -> OfflineDownloadDialog(vm, d, settings)
         Dialog.Converter -> ConverterDialog(vm, settings)
-        is Dialog.Photo -> {
-            val f = vm.app.media.photoFile(d.path)
-            val bmp = remember(d.path) { runCatching { android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }) }.getOrNull() }
-            androidx.compose.ui.window.Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-                Box(Modifier.fillMaxSize().background(Color.Black)) {
-                    bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize()) }
-                    Row(Modifier.align(Alignment.TopEnd).padding(12.dp)) {
-                        TextButton(onClick = { vm.app.startActivity(vm.shareIntent(f, "image/jpeg").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }) { Text("Compartilhar", color = Color.White) }
-                        IconButton(onClick = close) { Icon(Icons.Default.Close, "Fechar", tint = Color.White) }
-                    }
-                }
-            }
-        }
+        is Dialog.Photo -> PhotoViewerDialog(vm, d.path, d.label, close)
         is Dialog.MoveToProject -> AlertDialog(onDismissRequest = close, title = { Text("Mover para o projeto") }, text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 for (p in vm.projects.value) Text(p.name, Modifier.fillMaxWidth().clickable { vm.moveToProject(d.featureId, p.id); close() }.padding(12.dp))
             }
         }, confirmButton = {}, dismissButton = { TextButton(onClick = close) { Text("Cancelar") } })
+        is Dialog.AverageWaypoint -> AverageWaypointDialog(vm, d, settings)
+        is Dialog.BearingOffset -> BearingOffsetDialog(vm, d, settings)
+        is Dialog.ApplyDem -> ApplyDemDialog(vm, d)
     }
 }
 
@@ -489,6 +510,23 @@ fun WaypointDialog(vm: MainViewModel, f0: GeoFeature, s: Settings) {
     var ele by remember { mutableStateOf(pt.ele?.let { String.format(Locale.US, "%.2f", it) } ?: "") }
     var editorKey by remember { mutableStateOf(0) }
     var editorInit by remember { mutableStateOf(pt) }
+    var averaging by remember { mutableStateOf(false) }
+    val averager = remember { br.geomaps.core.CoordAverager() }
+    var avgSnap by remember { mutableStateOf(averager.snapshot()) }
+    val fix by vm.fix.collectAsStateWithLifecycle()
+
+    LaunchedEffect(averaging, fix) {
+        val f = fix ?: return@LaunchedEffect
+        if (!averaging || f.source == "Rede") return@LaunchedEffect
+        if (f.accuracy != null && f.accuracy > s.recMaxAccuracyM) return@LaunchedEffect
+        avgSnap = averager.add(f.lat, f.lon, f.altitude, f.accuracy?.toDouble(), f.time)
+        avgSnap.coord?.let { c ->
+            editorInit = c
+            c.ele?.let { ele = String.format(Locale.US, "%.2f", it) }
+            editorKey++
+        }
+    }
+
     val attrs = remember { mutableStateMapOf<String, String>().apply { putAll(f0.attrs) } }
     val photos = remember { mutableStateListOf<String>().apply { addAll(f0.photos) } }
     val project = vm.projects.value.firstOrNull { it.id == f0.projectId }
@@ -513,26 +551,43 @@ fun WaypointDialog(vm: MainViewModel, f0: GeoFeature, s: Settings) {
         CategoryField(vm, cat) { cat = it }
         Gap()
         Text("Coordenada", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        ScrollRow {
             OutlinedButton(onClick = {
+                averaging = false
                 val f = vm.fix.value
                 if (f == null) vm.toast("Sem sinal de GPS") else {
                     editorInit = Coord(f.lat, f.lon, f.altitude); ele = f.altitude?.let { String.format(Locale.US, "%.2f", it) } ?: ele; editorKey++
                 }
             }) { Text("GPS") }
             OutlinedButton(onClick = {
+                if (!averaging) { averager.reset(); avgSnap = averager.snapshot(); averaging = true }
+                else averaging = false
+            }) { Text(if (averaging) "Parar média (${avgSnap.count})" else "Média GPS") }
+            OutlinedButton(onClick = {
+                averaging = false
                 val c = vm.map.center()
-                val e = vm.app.dem.sample(c.lat, c.lon)
-                editorInit = Coord(c.lat, c.lon, e); e?.let { ele = String.format(Locale.US, "%.2f", it) }; editorKey++
+                editorInit = Coord(c.lat, c.lon, null); editorKey++
+                vm.sampleDemAsync(c.lat, c.lon) { e ->
+                    if (e != null) { editorInit = Coord(c.lat, c.lon, e); ele = String.format(Locale.US, "%.2f", e); editorKey++ }
+                }
             }) { Text("Centro do mapa") }
+        }
+        if (averaging || avgSnap.count > 0) {
+            val rmsTxt = avgSnap.rmsMeters?.let { " · RMS ±%.2f m".format(Locale.US, it) } ?: ""
+            Text(
+                (if (averaging) "Coletando média GPS: " else "Média coletada: ") + "${avgSnap.count} amostra(s)$rmsTxt",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
         androidx.compose.runtime.key(editorKey) { CoordEditor(editorInit, s) { coord = it } }
         Row(verticalAlignment = Alignment.CenterVertically) {
             NumField("Altitude (m)", ele, Modifier.weight(1f)) { ele = it }
             TextButton(onClick = {
                 val c = coord ?: return@TextButton
-                val e = vm.app.dem.sample(c.lat, c.lon)
-                if (e == null) vm.toast("MDE não baixado para esta área") else ele = String.format(Locale.US, "%.2f", e)
+                vm.sampleDemAsync(c.lat, c.lon) { e ->
+                    if (e == null) vm.toast("MDE não baixado para esta área") else ele = String.format(Locale.US, "%.2f", e)
+                }
             }) { Text("Do MDE") }
         }
         Gap()
@@ -550,7 +605,7 @@ fun WaypointDialog(vm: MainViewModel, f0: GeoFeature, s: Settings) {
         }
         AddAttribute(attrs)
         Gap()
-        PhotoEditor(vm, photos) { c -> editorInit = c; c.ele?.let { ele = String.format(Locale.US, "%.2f", it) }; editorKey++ }
+        PhotoEditor(vm, photos, name) { c -> editorInit = c; c.ele?.let { ele = String.format(Locale.US, "%.2f", it) }; editorKey++ }
     }
 }
 
@@ -632,7 +687,7 @@ fun FeaturePropsDialog(vm: MainViewModel, f0: GeoFeature, s: Settings) {
         }
         AddAttribute(attrs)
         Gap()
-        PhotoEditor(vm, photos, null)
+        PhotoEditor(vm, photos, name, null)
     }
 }
 
@@ -702,28 +757,275 @@ fun ImportDialog(vm: MainViewModel, d: Dialog.Import) {
 @Composable
 fun ExportDialog(vm: MainViewModel, d: Dialog.Export, s: Settings) {
     var fmt by remember { mutableStateOf(ExportFormat.KMZ) }
+    var allFeats by remember { mutableStateOf<List<GeoFeature>>(emptyList()) }
+    var selTypes by remember { mutableStateOf(GeomType.entries.toSet()) }
+    var selCategory by remember { mutableStateOf<String?>(null) }
+    var selFolder by remember { mutableStateOf<String?>(null) }
+    var useUtm by remember { mutableStateOf(false) }
+    var includeZ by remember { mutableStateOf(true) }
+    var kmzPhotoMax by remember { mutableStateOf<Int?>(null) }
+    var dxfTextH by remember { mutableStateOf("2.0") }
+
+    LaunchedEffect(d.projectId, d.featureIds) {
+        vm.loadExportFeatures(d.projectId, d.featureIds) { allFeats = it }
+    }
+
+    val options = br.geomaps.core.ExportOptions(
+        types = selTypes,
+        category = selCategory,
+        folder = selFolder,
+        useUtm = useUtm,
+        includeZ = includeZ,
+        kmzPhotoMaxPx = kmzPhotoMax,
+        dxfTextHeight = CoordFormat.num(dxfTextH)?.takeIf { it > 0 } ?: 2.0,
+    )
+    val filteredCount = remember(allFeats, options) { options.filter(allFeats).size }
+    val categories = remember(allFeats) { allFeats.map { it.category }.filter { it.isNotBlank() }.distinct().sorted() }
+    val folders = remember(allFeats) { allFeats.map { it.folder }.filter { it.isNotBlank() }.distinct().sorted() }
+
     FormDialog("Exportar: ${d.title}", { vm.dialog.value = null }, onConfirm = null, extraButton = {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedButton(onClick = { vm.export(d.projectId, d.featureIds, fmt, false, d.title); vm.dialog.value = null }) { Text("Salvar") }
-            Button(onClick = { vm.export(d.projectId, d.featureIds, fmt, true, d.title); vm.dialog.value = null }) { Text("Compartilhar") }
+            OutlinedButton(
+                onClick = { vm.export(d.projectId, d.featureIds, fmt, false, d.title, options); vm.dialog.value = null },
+                enabled = allFeats.isEmpty() || filteredCount > 0,
+            ) { Text("Salvar") }
+            Button(
+                onClick = { vm.export(d.projectId, d.featureIds, fmt, true, d.title, options); vm.dialog.value = null },
+                enabled = allFeats.isEmpty() || filteredCount > 0,
+            ) { Text("Compartilhar") }
         }
     }) {
         for (f in ExportFormat.entries) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { fmt = f }) {
             RadioButton(fmt == f, { fmt = f }); Text(f.label)
         }
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+
+        // Opções específicas do formato selecionado
+        when (fmt) {
+            ExportFormat.SHP -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(useUtm, { useUtm = it }); Spacer(Modifier.width(8.dp)); Text("Projetar em UTM (${s.datum.label})")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(includeZ, { includeZ = it }); Spacer(Modifier.width(8.dp)); Text("Incluir cota Z (Shapefile 3D)")
+                }
+            }
+            ExportFormat.GPKG -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(useUtm, { useUtm = it }); Spacer(Modifier.width(8.dp)); Text("Projetar em UTM (${s.datum.label})")
+                }
+            }
+            ExportFormat.KMZ -> {
+                Text("Fotos no KMZ", style = MaterialTheme.typography.labelLarge)
+                ScrollRow {
+                    FilterChip(kmzPhotoMax == null, { kmzPhotoMax = null }, label = { Text("Originais") })
+                    FilterChip(kmzPhotoMax == 1280, { kmzPhotoMax = 1280 }, label = { Text("Compactas (1280px)") })
+                    FilterChip(kmzPhotoMax == 0, { kmzPhotoMax = 0 }, label = { Text("Sem fotos") })
+                }
+            }
+            ExportFormat.DXF -> {
+                NumField("Altura do texto no CAD (m)", dxfTextH, Modifier.fillMaxWidth()) { dxfTextH = it }
+            }
+            else -> {}
+        }
+
+        // Filtros (quando exportando mais de 1 elemento)
+        if (allFeats.size > 1) {
+            Gap(6)
+            Text("Filtros ($filteredCount de ${allFeats.size} elementos)", style = MaterialTheme.typography.labelLarge)
+            ScrollRow {
+                for (t in GeomType.entries) {
+                    val on = t in selTypes
+                    FilterChip(on, { selTypes = if (on) selTypes - t else selTypes + t }, label = { Text("${t.label}s") })
+                }
+            }
+            if (categories.isNotEmpty()) {
+                ScrollRow {
+                    FilterChip(selCategory == null, { selCategory = null }, label = { Text("Todas categorias") })
+                    for (c in categories) FilterChip(selCategory == c, { selCategory = if (selCategory == c) null else c }, label = { Text(c) })
+                }
+            }
+            if (folders.size > 1) {
+                ScrollRow {
+                    FilterChip(selFolder == null, { selFolder = null }, label = { Text("Todas pastas") })
+                    for (fl in folders) FilterChip(selFolder == fl, { selFolder = if (selFolder == fl) null else fl }, label = { Text(fl) })
+                }
+            }
+        }
+
         Gap()
         val note = when (fmt) {
-            ExportFormat.KMZ, ExportFormat.KML -> "Abre no Google Earth e no Google My Maps (web). O app Google Maps não importa KML."
-            ExportFormat.SHP -> "Um shapefile por tipo de geometria, datum ${s.datum.label}, codificação UTF-8 (.cpg)."
+            ExportFormat.KMZ, ExportFormat.KML -> "Abre no Google Earth e no Google My Maps (web). Use \"Compactas\" para enviar por WhatsApp."
+            ExportFormat.SHP -> if (useUtm) "Shapefile UTM ${s.fixedZone?.let { "fuso $it${if (s.fixedSouth) "S" else "N"}" } ?: "(fuso automático)"}, ${s.datum.label}, UTF-8 (.cpg)."
+            else "Um shapefile por tipo de geometria, datum ${s.datum.label}, UTF-8 (.cpg)."
             ExportFormat.DXF -> "Coordenadas UTM ${s.fixedZone?.let { "fuso $it${if (s.fixedSouth) "S" else "N"}" } ?: "(fuso do centro dos dados)"}, ${s.datum.label}."
             ExportFormat.CSV -> "Somente pontos; separador ponto e vírgula; inclui UTM."
             ExportFormat.GPX -> "Áreas são exportadas como trilhas fechadas."
-            ExportFormat.GPKG -> "GeoPackage com tabelas de pontos, trilhas e áreas (EPSG:4326)."
+            ExportFormat.GPKG -> if (useUtm) "GeoPackage em UTM (${s.datum.label})." else "GeoPackage com tabelas de pontos, trilhas e áreas (EPSG:4326)."
             ExportFormat.GEOJSON -> "GeoJSON com estilos no padrão simplestyle."
+            ExportFormat.PDF -> "Gera relatório A4 com captura do mapa atual, tabela UTM/LatLon de pontos, resumo/perfil de trilhas e grade de fotos."
         }
         Text(note, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
         Text("Em \"Salvar\" o seletor do Android permite escolher o Google Drive ou outra nuvem.", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
     }
+}
+
+@Composable
+fun AverageWaypointDialog(vm: MainViewModel, d: Dialog.AverageWaypoint, s: Settings) {
+    val averager = remember { br.geomaps.core.CoordAverager() }
+    var running by remember { mutableStateOf(true) }
+    var snap by remember { mutableStateOf(averager.snapshot()) }
+    val fix by vm.fix.collectAsStateWithLifecycle()
+
+    LaunchedEffect(running, fix) {
+        val f = fix ?: return@LaunchedEffect
+        if (!running || f.source == "Rede") return@LaunchedEffect
+        if (f.accuracy != null && f.accuracy > s.recMaxAccuracyM) return@LaunchedEffect
+        snap = averager.add(f.lat, f.lon, f.altitude, f.accuracy?.toDouble(), f.time)
+    }
+
+    FormDialog(
+        "Média de coordenadas (GPS)", { vm.dialog.value = null },
+        confirm = "Usar coordenada",
+        onConfirm = if (snap.coord != null) ({
+            val c = snap.coord!!
+            vm.dialog.value = null
+            if (d.onPick != null) d.onPick.invoke(c) else vm.newWaypoint(c)
+        }) else null,
+        extraButton = {
+            Row {
+                TextButton(onClick = { running = !running }) { Text(if (running) "Pausar" else "Continuar") }
+                TextButton(onClick = { averager.reset(); snap = averager.snapshot(); running = true }) { Text("Zerar") }
+            }
+        },
+    ) {
+        Text("Acumula amostras válidas do GPS ponderadas pela precisão (1/σ²) para reduzir erros de posição em campo.", style = MaterialTheme.typography.bodySmall)
+        Gap()
+        val f = fix
+        Text(
+            when {
+                f == null -> "Aguardando sinal de GPS…"
+                f.source == "Rede" -> "Ignorando posição de rede (aguardando GPS)…"
+                f.accuracy != null && f.accuracy > s.recMaxAccuracyM -> "Precisão atual (±${f.accuracy.toInt()} m) pior que o limite (${s.recMaxAccuracyM} m)"
+                running -> "Coletando amostras (${f.quality ?: f.source})…"
+                else -> "Coleta pausada"
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Gap()
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Column {
+                Text("Amostras", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                Text("${snap.count}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            }
+            Column {
+                Text("Tempo", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                Text(CoordFormat.duration(snap.elapsedMs), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            }
+            Column {
+                Text("Dispersão RMS", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                Text(snap.rmsMeters?.let { "±%.2f m".format(Locale.US, it) } ?: "—", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            }
+        }
+        snap.coord?.let { c ->
+            Gap(10)
+            Surface(shape = RoundedCornerShape(8.dp), tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp)) {
+                    Text("Coordenada média (${s.datum.label})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(CoordFormat.format(c.lat, c.lon, s.coordPrefs), fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                    if (s.coordSystem != CoordSystem.DD) {
+                        Text(CoordFormat.dd(c.lat, c.lon), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    }
+                    c.ele?.let {
+                        val sd = snap.eleStdMeters?.let { d -> " (±%.2f m)".format(Locale.US, d) } ?: ""
+                        Text("Altitude média: %.2f m$sd".format(Locale.US, it), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun BearingOffsetDialog(vm: MainViewModel, d: Dialog.BearingOffset, s: Settings) {
+    val heading by vm.heading.collectAsStateWithLifecycle()
+    var azimuth by remember { mutableStateOf(heading?.let { "%.1f".format(Locale.US, it) } ?: "0") }
+    var distance by remember { mutableStateOf("10") }
+    var deltaEle by remember { mutableStateOf("") }
+
+    val target = remember(azimuth, distance, deltaEle, d.origin) {
+        val az = CoordFormat.num(azimuth)
+        val dist = CoordFormat.num(distance)
+        if (az == null || dist == null || dist < 0) null
+        else TrackOps.irradiate(d.origin, (az % 360.0 + 360.0) % 360.0, dist, CoordFormat.num(deltaEle))
+    }
+
+    FormDialog(
+        "Ponto por rumo e distância", { vm.dialog.value = null },
+        confirm = if (d.purpose == "waypoint") "Criar ponto" else "Adicionar vértice",
+        onConfirm = if (target != null) ({ vm.applyBearingOffset(target, d.purpose) }) else null,
+    ) {
+        Text("Origem: ${d.originLabel}", fontWeight = FontWeight.SemiBold)
+        Text(CoordFormat.format(d.origin.lat, d.origin.lon, s.coordPrefs), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+        Gap()
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NumField("Azimute verdadeiro (°)", azimuth, Modifier.weight(1f)) { azimuth = it }
+            OutlinedButton(onClick = {
+                val h = heading
+                if (h == null) vm.toast("Bússola indisponível") else azimuth = "%.1f".format(Locale.US, h)
+            }) { Text("Bússola" + (heading?.let { " ${it.toInt()}°" } ?: "")) }
+        }
+        Gap(6)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NumField("Distância (m)", distance, Modifier.weight(1f)) { distance = it }
+            NumField("Desnível ΔZ (m, opc.)", deltaEle, Modifier.weight(1f)) { deltaEle = it }
+        }
+        Gap(10)
+        if (target == null) {
+            Text("Informe azimute e distância válidos.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+        } else {
+            Surface(shape = RoundedCornerShape(8.dp), tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(10.dp)) {
+                    Text("Coordenada calculada", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text(CoordFormat.format(target.lat, target.lon, s.coordPrefs), fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                    if (s.coordSystem != CoordSystem.DD) {
+                        Text(CoordFormat.dd(target.lat, target.lon), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    }
+                    target.ele?.let { Text("Altitude estimada: %.2f m".format(Locale.US, it), style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ApplyDemDialog(vm: MainViewModel, d: Dialog.ApplyDem) {
+    var overwrite by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { vm.dialog.value = null },
+        title = { Text("Aplicar altitude do MDE") },
+        text = {
+            Column {
+                Text("Preenche a cota Z dos vértices de \"${d.title}\" usando o modelo digital de elevação baixado (Copernicus/SRTM).")
+                Gap()
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { overwrite = false }) {
+                    RadioButton(!overwrite, { overwrite = false }); Text("Somente vértices sem altitude")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { overwrite = true }) {
+                    RadioButton(overwrite, { overwrite = true }); Text("Sobrescrever todas as altitudes")
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                vm.dialog.value = null
+                if (d.featureId != null) vm.applyDemToFeature(d.featureId, overwrite)
+                else if (d.projectId != null) vm.applyDemToProject(d.projectId, overwrite)
+            }) { Text("Aplicar") }
+        },
+        dismissButton = { TextButton(onClick = { vm.dialog.value = null }) { Text("Cancelar") } },
+    )
 }
 
 @Composable
@@ -891,11 +1193,10 @@ fun ConverterDialog(vm: MainViewModel, s: Settings) {
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { vm.dialog.value = null; vm.map.flyTo(lat, lon, 17.0) }) { Text("Ir para") }
-                Button(onClick = { vm.newWaypoint(Coord(lat, lon, vm.app.dem.sample(lat, lon))) }) { Text("Criar ponto") }
+                Button(onClick = {
+                    vm.sampleDemAsync(lat, lon) { ele -> vm.newWaypoint(Coord(lat, lon, ele)) }
+                }) { Text("Criar ponto") }
             }
         }
     }
 }
-
-@Suppress("unused")
-private val unusedBorder = BorderStroke(1.dp, Color.Gray)

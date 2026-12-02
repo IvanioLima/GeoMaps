@@ -59,6 +59,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val projects = MutableStateFlow<List<Project>>(emptyList())
     val features = MutableStateFlow<List<GeoFeature>>(emptyList())
+    val customSources = MutableStateFlow<List<br.geomaps.data.Db.CustomSource>>(emptyList())
+    val versionsTick = MutableStateFlow(0)
     val selectedId = MutableStateFlow<Long?>(null)
     val mode = MutableStateFlow<Mode>(Mode.Browse)
     val screen = MutableStateFlow(Screen.NONE)
@@ -85,6 +87,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val undoStack = ArrayDeque<Edit>()
     private val redoStack = ArrayDeque<Edit>()
     private var lastAlert = 0L
+    private var toneGen: android.media.ToneGenerator? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -92,6 +95,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (settings.value.activeProjectId == 0L || repo.projects().none { it.id == settings.value.activeProjectId }) {
                 app.settings.update { it.copy(activeProjectId = pid) }
             }
+            customSources.value = app.db.customSources()
             if (recorder.state.value.active.not() && recorder.restore()) {
                 message.value = "Gravação anterior recuperada (pausada). Toque em Continuar ou Concluir."
             }
@@ -131,8 +135,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            combine(settings.map { it.baseMap to (it.googleKeyEffective + "|" + it.arcgisKey) }.distinctUntilChanged(), offline.areas) { a, b -> a to b }
-                .collect { applyBase() }
+            combine(
+                settings.map { Triple(it.baseMap, it.googleKeyEffective + "|" + it.arcgisKey, it.activeOverlays) }.distinctUntilChanged(),
+                offline.areas,
+                customSources,
+                app.glyphsReady,
+            ) { a, _, _, _ -> a }.collect { applyBase() }
         }
         viewModelScope.launch { offline.messages.collect { m -> if (m != null) { message.value = m; offline.consumeMessage() } } }
         // Dados vindos do Drive trocam os ids dos elementos: o desfazer/refazer anterior deixa de valer
@@ -155,13 +163,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         map.onUserGesture = { if (follow.value != FollowMode.OFF) follow.value = FollowMode.OFF }
     }
 
+    override fun onCleared() {
+        runCatching { toneGen?.release() }
+        toneGen = null
+        super.onCleared()
+    }
+
     private suspend fun reload() {
-        val (ps, fs) = withContext(Dispatchers.IO) {
+        val (ps, fs, cs) = withContext(Dispatchers.IO) {
             val ps = repo.projects()
-            ps to repo.features(ps.filter { it.visible }.map { it.id })
+            Triple(ps, repo.features(ps.filter { it.visible }.map { it.id }), app.db.customSources())
         }
         projects.value = ps
         features.value = fs
+        customSources.value = cs
         if (selectedId.value != null && fs.none { it.id == selectedId.value }) selectedId.value = null
     }
 
@@ -236,9 +251,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Abre a atualização do Google Play (definido pela MainActivity). */
     var playUpdateCheck: ((manual: Boolean) -> Unit)? = null
 
-    // ------------------------------------------------------------------ base cartográfica
+    // ------------------------------------------------------------------ base cartográfica e camadas personalizadas
 
-    fun allBases(): List<BaseMap> = BaseMaps.builtIn
+    fun allBases(): List<BaseMap> =
+        BaseMaps.builtIn + customSources.value.filter { !it.overlay }.map { BaseMaps.fromCustomSource(it, app.tileServer) }
+
+    fun activeOverlayBases(): List<BaseMap> {
+        val activeIds = settings.value.activeOverlays
+        return customSources.value
+            .filter { it.overlay && it.id in activeIds }
+            .map { BaseMaps.fromCustomSource(it, app.tileServer) }
+    }
+
+    fun saveCustomSource(src: br.geomaps.data.Db.CustomSource) = io {
+        val id = app.db.saveCustomSource(src)
+        customSources.value = app.db.customSources()
+        if (src.overlay) {
+            app.settings.update { it.copy(activeOverlays = it.activeOverlays + id) }
+        }
+        message.value = "Camada salva: ${src.name}"
+    }
+
+    fun deleteCustomSource(src: br.geomaps.data.Db.CustomSource) = io {
+        if (src.type.equals("mbtiles", true)) {
+            app.tileServer.closeFile(src.url)
+            runCatching { app.tileServer.fileFor(src.url).delete() }
+        }
+        app.db.deleteCustomSource(src.id)
+        if (settings.value.baseMap == "custom_${src.id}") app.settings.update { it.copy(baseMap = "osm") }
+        if (src.id in settings.value.activeOverlays) app.settings.update { it.copy(activeOverlays = it.activeOverlays - src.id) }
+        customSources.value = app.db.customSources()
+        message.value = "Camada removida"
+    }
+
+    fun toggleOverlay(id: Long, enabled: Boolean) {
+        app.settings.update { s ->
+            s.copy(activeOverlays = if (enabled) s.activeOverlays + id else s.activeOverlays - id)
+        }
+    }
+
+    fun setCustomOpacity(src: br.geomaps.data.Db.CustomSource, opacity: Float) = io {
+        app.db.saveCustomSource(src.copy(opacity = opacity.coerceIn(0.05f, 1f)))
+        customSources.value = app.db.customSources()
+    }
+
+    fun importMbTiles(uri: Uri, asOverlay: Boolean) = io("Importando MBTiles…") {
+        val rawName = fileName(uri)
+        val safe = rawName.replace(Regex("[^A-Za-z0-9._\\-]"), "_").ifBlank { "mapa_${System.currentTimeMillis()}.mbtiles" }
+        val fileName = if (safe.endsWith(".mbtiles", true)) safe else "$safe.mbtiles"
+        val dest = app.tileServer.fileFor(fileName)
+        app.contentResolver.openInputStream(uri)?.use { ins ->
+            dest.outputStream().use { out -> ins.copyTo(out, 256 * 1024) }
+        } ?: throw IllegalStateException("Não foi possível ler o arquivo MBTiles")
+        val meta = runCatching { app.tileServer.inspect(dest) }.getOrElse {
+            dest.delete()
+            throw IllegalStateException("Arquivo MBTiles inválido: ${it.message}")
+        }
+        val id = app.db.saveCustomSource(
+            br.geomaps.data.Db.CustomSource(
+                name = meta.name,
+                type = "mbtiles",
+                url = fileName,
+                minZoom = meta.minZoom,
+                maxZoom = meta.maxZoom,
+                tileSize = 256,
+                overlay = asOverlay,
+                opacity = if (asOverlay) 0.85f else 1f,
+                allowOffline = false,
+            ),
+        )
+        customSources.value = app.db.customSources()
+        if (asOverlay) app.settings.update { it.copy(activeOverlays = it.activeOverlays + id) }
+        else app.settings.update { it.copy(baseMap = "custom_$id") }
+        message.value = "MBTiles adicionado: ${meta.name}"
+        meta.bounds?.let { b ->
+            withContext(Dispatchers.Main) {
+                map.fit(listOf(Coord(b.minLat, b.minLon), Coord(b.maxLat, b.maxLon)))
+            }
+        }
+    }
+
+    fun zoomToMbTiles(src: br.geomaps.data.Db.CustomSource) {
+        if (!src.type.equals("mbtiles", true)) return
+        viewModelScope.launch {
+            val b = withContext(Dispatchers.IO) { runCatching { app.tileServer.inspect(app.tileServer.fileFor(src.url)).bounds }.getOrNull() }
+            if (b != null) {
+                screen.value = Screen.NONE
+                map.fit(listOf(Coord(b.minLat, b.minLon), Coord(b.maxLat, b.maxLon)))
+            } else toast("Este MBTiles não informa limites (bounds)")
+        }
+    }
 
     private var baseJob: Job? = null
 
@@ -248,9 +350,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val s = settings.value
             val base = allBases().firstOrNull { it.id == s.baseMap } ?: BaseMaps.builtIn.first { it.id == "osm" }
             if (map.map == null) return@launch
-            val overlays = emptyList<BaseMap>()
+            val overlays = activeOverlayBases()
             if (base.styleUrl != null) {
-                map.setStyleUrl(base.styleUrl)
+                map.setStyleUrl(base.styleUrl, overlays)
                 return@launch
             }
             val tiles: List<String> = when {
@@ -264,11 +366,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     session.getOrNull()?.let { BaseMaps.googleTiles(it, s.googleKeyEffective) } ?: run {
                         // Sem conexão para abrir a sessão do Google: mostra uma base alternativa sem mudar a escolha do usuário
                         val hasVector = offline.areas.value.any { it.kind == "vector" && it.size > 0 }
-                        message.value = "Google indisponível agora (sem conexão?). Mostrando " + if (hasVector) "o OSM vetorial offline." else "o OpenStreetMap."
-                        if (hasVector) map.setStyleUrl(BaseMaps.OSM_VECTOR_STYLE)
-                        else {
-                            val osm = BaseMaps.builtIn.first { it.id == "osm" }
-                            map.setStyleJson(BaseMaps.rasterStyle(osm, osm.tiles!!, overlays, offline.rasterLayersFor("esri"), br.geomaps.map.Glyphs.urlTemplate(app)))
+                        val hasEsri = offline.rasterLayersFor("esri").isNotEmpty()
+                        message.value = "Google indisponível agora (sem conexão?). Mostrando " +
+                            when {
+                                hasVector -> "o OSM vetorial offline."
+                                hasEsri -> "o Esri offline."
+                                else -> "o OpenStreetMap."
+                            }
+                        when {
+                            hasVector -> map.setStyleUrl(BaseMaps.OSM_VECTOR_STYLE, overlays)
+                            hasEsri -> {
+                                val esri = BaseMaps.builtIn.first { it.id == "esri" }
+                                map.setStyleJson(BaseMaps.rasterStyle(esri, esri.tiles!!, overlays, offline.rasterLayersFor("esri"), br.geomaps.map.Glyphs.urlTemplate(app)))
+                            }
+                            else -> {
+                                val osm = BaseMaps.builtIn.first { it.id == "osm" }
+                                map.setStyleJson(BaseMaps.rasterStyle(osm, osm.tiles!!, overlays, offline.rasterLayersFor("osm"), br.geomaps.map.Glyphs.urlTemplate(app)))
+                            }
                         }
                         return@launch
                     }
@@ -332,14 +446,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun onLongPress(lat: Double, lon: Double) {
         if (mode.value != Mode.Browse) return
-        newWaypoint(Coord(lat, lon, app.dem.sample(lat, lon)))
+        viewModelScope.launch {
+            val ele = withContext(Dispatchers.IO) { app.dem.sample(lat, lon) }
+            newWaypoint(Coord(lat, lon, ele))
+        }
     }
 
-    /** Ajusta a coordenada ao vértice mais próximo dentro da tolerância (snapping). */
+    /** Consulta altitude do MDE fora da thread principal. */
+    fun sampleDemAsync(lat: Double, lon: Double, onResult: (Double?) -> Unit) {
+        viewModelScope.launch {
+            val ele = withContext(Dispatchers.IO) { app.dem.sample(lat, lon) }
+            onResult(ele)
+        }
+    }
+
+    /** Ajusta a coordenada ao vértice mais próximo dentro da tolerância (snapping), sem bloquear a UI. */
     fun snap(lat: Double, lon: Double, exclude: Long? = null): Coord {
         val s = settings.value
-        val ele = app.dem.sample(lat, lon)
-        if (!s.snapping) return Coord(lat, lon, ele)
+        if (!s.snapping) return Coord(lat, lon, null)
         val tol = s.snapPx * app.resources.displayMetrics.density * map.metersPerPixel()
         val local = GeoMath.Local(Coord(lat, lon))
         var best: Coord? = null; var bestD = tol
@@ -356,7 +480,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (d < bestD) { bestD = d; best = c }
             }
         }
-        return best?.copy(time = null, acc = null) ?: Coord(lat, lon, ele)
+        return best?.copy(time = null, acc = null) ?: Coord(lat, lon, null)
     }
 
     private fun renderMode(m: Mode) {
@@ -478,8 +602,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun snapshot(projectId: Long, label: String) = io { repo.snapshot(projectId, label); message.value = "Versão salva" }
-    fun restoreVersion(projectId: Long, versionId: Long) = io("Restaurando…") { repo.restoreVersion(projectId, versionId); message.value = "Versão restaurada" }
+    fun snapshot(projectId: Long, label: String) = io {
+        repo.snapshot(projectId, label)
+        versionsTick.value = versionsTick.value + 1
+        message.value = "Versão salva"
+    }
+
+    fun restoreVersion(projectId: Long, versionId: Long) = io("Restaurando…") {
+        repo.restoreVersion(projectId, versionId)
+        versionsTick.value = versionsTick.value + 1
+        message.value = "Versão restaurada"
+    }
+
+    fun deleteVersion(versionId: Long) = io {
+        app.db.deleteVersion(versionId)
+        versionsTick.value = versionsTick.value + 1
+    }
 
     fun zoomToProject(id: Long) {
         viewModelScope.launch {
@@ -503,6 +641,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importUri(uri: Uri, targetProject: Long? = null) {
         io("Lendo arquivo…") {
             val name = fileName(uri)
+            if (name.endsWith(".mbtiles", true)) {
+                withContext(Dispatchers.Main) { importMbTiles(uri, asOverlay = false) }
+                return@io
+            }
             val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("Não foi possível ler o arquivo")
             if (name.endsWith(".geomaps", true)) {
                 val n = Backup.restore(repo, bytes)
@@ -530,33 +672,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ------------------------------------------------------------------ exportação / compartilhamento
 
-    fun export(projectId: Long?, featureIds: List<Long>?, format: ExportFormat, share: Boolean, title: String) {
-        io("Gerando arquivo…") {
-            val feats = when {
-                featureIds != null -> featureIds.mapNotNull { repo.feature(it) }
-                projectId != null -> repo.features(listOf(projectId))
-                else -> features.value
+    fun loadExportFeatures(projectId: Long?, featureIds: List<Long>?, onLoaded: (List<GeoFeature>) -> Unit) {
+        viewModelScope.launch {
+            val feats = withContext(Dispatchers.IO) {
+                when {
+                    featureIds != null -> featureIds.mapNotNull { repo.feature(it) }
+                    projectId != null -> repo.features(listOf(projectId))
+                    else -> features.value
+                }
             }
-            if (feats.isEmpty()) throw IllegalStateException("Nada para exportar")
-            if (format == ExportFormat.CSV && feats.none { it.type == GeomType.POINT }) throw IllegalStateException("CSV exporta apenas pontos")
-            val safe = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "geomaps" }
-            val bytes = repo.export(feats, format, title, settings.value.coordPrefs)
-            exportRequest.value = ExportRequest(bytes, "$safe.${format.ext}", format.mime, share, format)
+            onLoaded(feats)
+        }
+    }
+
+    fun export(
+        projectId: Long?,
+        featureIds: List<Long>?,
+        format: ExportFormat,
+        share: Boolean,
+        title: String,
+        options: br.geomaps.core.ExportOptions = br.geomaps.core.ExportOptions(),
+    ) {
+        fun runExport(mapBmp: android.graphics.Bitmap?) {
+            io(if (format == ExportFormat.PDF) "Gerando relatório PDF…" else "Gerando arquivo…") {
+                try {
+                    val allFeats = when {
+                        featureIds != null -> featureIds.mapNotNull { repo.feature(it) }
+                        projectId != null -> repo.features(listOf(projectId))
+                        else -> features.value
+                    }
+                    val feats = options.filter(allFeats)
+                    if (feats.isEmpty()) throw IllegalStateException("Nenhum elemento selecionado para exportar")
+                    if (format == ExportFormat.CSV && feats.none { it.type == GeomType.POINT }) throw IllegalStateException("CSV exporta apenas pontos")
+                    val safe = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "geomaps" }
+                    val s = settings.value
+                    val bytes = repo.export(
+                        features = feats,
+                        format = format,
+                        name = title,
+                        prefs = s.coordPrefs,
+                        options = options,
+                        useKm = s.useKm,
+                        demSampler = { la, lo -> app.dem.sample(la, lo) },
+                        mapSnapshot = mapBmp,
+                    )
+                    exportRequest.value = ExportRequest(bytes, "$safe.${format.ext}", format.mime, share, format)
+                } finally {
+                    runCatching { mapBmp?.recycle() }
+                }
+            }
+        }
+
+        if (format == ExportFormat.PDF && map.map != null) {
+            busy.value = "Capturando mapa…"
+            map.snapshot { bmp -> runExport(bmp) }
+        } else {
+            runExport(null)
         }
     }
 
     // ------------------------------------------------------------------ waypoints e elementos
 
+    /** Coordenada atual (GPS ou centro do mapa), sem bloquear a thread principal com I/O. */
     fun currentCoord(): Coord {
         val f = fix.value
         return if (f != null) Coord(f.lat, f.lon, f.altitude, f.time, f.accuracy?.toDouble())
-        else map.center().let { Coord(it.lat, it.lon, app.dem.sample(it.lat, it.lon)) }
+        else map.center()
     }
 
     fun newWaypoint(at: Coord? = null) {
-        val c = at ?: currentCoord()
-        val n = features.value.count { it.type == GeomType.POINT && it.projectId == activeProjectId() } + 1
-        dialog.value = Dialog.Waypoint(GeoFeature(projectId = activeProjectId(), name = "Ponto $n", geom = Geom.Pt(c)))
+        if (at != null) {
+            val n = features.value.count { it.type == GeomType.POINT && it.projectId == activeProjectId() } + 1
+            dialog.value = Dialog.Waypoint(GeoFeature(projectId = activeProjectId(), name = "Ponto $n", geom = Geom.Pt(at)))
+            return
+        }
+        val f = fix.value
+        if (f != null) {
+            newWaypoint(Coord(f.lat, f.lon, f.altitude, f.time, f.accuracy?.toDouble()))
+        } else {
+            val ctr = map.center()
+            viewModelScope.launch {
+                val ele = withContext(Dispatchers.IO) { app.dem.sample(ctr.lat, ctr.lon) }
+                newWaypoint(Coord(ctr.lat, ctr.lon, ele))
+            }
+        }
     }
 
     fun saveFeature(f: GeoFeature) {
@@ -606,14 +805,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return java.io.File(dir, "cam_${System.currentTimeMillis()}.jpg")
     }
 
-    fun takeCameraPhoto(file: java.io.File, onResult: (String, Coord?) -> Unit) {
+    fun takeCameraPhoto(file: java.io.File, label: String = "", onResult: (String, Coord?) -> Unit) {
         io {
             if (!file.exists() || file.length() == 0L) return@io
-            val c = currentCoord()
-            app.media.writeExif(file, c)
-            val name = app.media.savePhoto(file.readBytes(), "jpg")
+            val f = fix.value
+            val c = if (f != null) Coord(f.lat, f.lon, f.altitude ?: app.dem.sample(f.lat, f.lon), f.time, f.accuracy?.toDouble())
+            else map.center().let { Coord(it.lat, it.lon, app.dem.sample(it.lat, it.lon), System.currentTimeMillis()) }
+            val s = settings.value
+            val finalFile = if (s.photoWatermark) {
+                val stamped = java.io.File(file.parentFile, "wm_${file.name}")
+                if (br.geomaps.data.PhotoWatermark.stampToFile(file, stamped, c, s, label, media = app.media)) stamped else file
+            } else file
+            app.media.writeExif(finalFile, c)
+            val name = app.media.savePhoto(finalFile.readBytes(), "jpg")
             file.delete()
+            if (finalFile !== file) finalFile.delete()
             withContext(Dispatchers.Main) { onResult(name, c) }
+        }
+    }
+
+    /** Compartilha uma foto gerando cópia estampada com coordenada/data sob demanda (sem alterar a original). */
+    fun sharePhotoWithWatermark(photoPath: String, label: String) {
+        io("Preparando foto…") {
+            val src = app.media.photoFile(photoPath)
+            if (!src.exists()) throw IllegalStateException("Foto não encontrada")
+            val exif = app.media.exifCoord(src) ?: (selected.value?.geom as? Geom.Pt)?.c
+            val bytes = br.geomaps.data.PhotoWatermark.stampBytes(src, exif, settings.value, label, media = app.media)
+                ?: src.readBytes()
+            val outDir = java.io.File(app.cacheDir, "share").apply { mkdirs() }
+            val out = java.io.File(outDir, "coord_${photoPath.substringBeforeLast('.')}.jpg")
+            out.writeBytes(bytes)
+            if (exif != null) app.media.writeExif(out, exif)
+            withContext(Dispatchers.Main) {
+                app.startActivity(shareIntent(out, "image/jpeg").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
         }
     }
 
@@ -643,13 +868,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun drawAddCoord(c: Coord) {
-        when (val m = mode.value) {
-            is Mode.Draw -> mode.value = m.copy(pts = m.pts + c.copy(ele = c.ele ?: app.dem.sample(c.lat, c.lon)))
-            is Mode.EditVertices -> vertexApply(m, c.copy(ele = c.ele ?: app.dem.sample(c.lat, c.lon)))
-            is Mode.Measure -> mode.value = m.copy(pts = m.pts + c)
-            else -> {}
+        viewModelScope.launch {
+            val resolved = if (c.ele != null) c else c.copy(ele = withContext(Dispatchers.IO) { app.dem.sample(c.lat, c.lon) })
+            when (val m = mode.value) {
+                is Mode.Draw -> mode.value = m.copy(pts = m.pts + resolved)
+                is Mode.EditVertices -> vertexApply(m, resolved)
+                is Mode.Measure -> mode.value = m.copy(pts = m.pts + resolved)
+                else -> {}
+            }
+            map.flyTo(resolved.lat, resolved.lon)
         }
-        map.flyTo(c.lat, c.lon)
     }
 
     fun drawUndo() {
@@ -757,10 +985,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun editNextPart() {
         val m = mode.value as? Mode.EditVertices ?: return
         val f = features.value.firstOrNull { it.id == m.featureId } ?: return
-        val parts: List<List<Coord>> = when (val g = f.geom) { is Geom.Line -> g.parts; is Geom.Poly -> g.polys.flatten(); else -> return }
+        val updatedGeom: Geom = when (val og = f.geom) {
+            is Geom.Pt -> Geom.Pt(m.pts.first())
+            is Geom.Line -> Geom.Line(og.parts.toMutableList().also { it[m.part] = m.pts })
+            is Geom.Poly -> {
+                var k = 0
+                Geom.Poly(og.polys.map { poly -> poly.map { r -> if (k++ == m.part) m.pts else r } })
+            }
+        }
+        val parts: List<List<Coord>> = when (updatedGeom) {
+            is Geom.Line -> updatedGeom.parts
+            is Geom.Poly -> updatedGeom.polys.flatten()
+            else -> return
+        }
         if (parts.size < 2) return
-        commitVertices(keepEditing = true)
         val next = (m.part + 1) % parts.size
+        if (updatedGeom != f.geom) {
+            val updatedFeature = f.copy(geom = updatedGeom)
+            // Atualiza lista em memória imediatamente para evitar sobrescrita caso o usuário mude de parte rápido
+            features.value = features.value.map { if (it.id == f.id) updatedFeature else it }
+            commit("Editar vértices de ${f.name}", listOf(f), listOf(updatedFeature))
+        }
         mode.value = m.copy(part = next, pts = parts[next], selected = emptySet(), history = emptyList())
     }
 
@@ -779,7 +1024,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!keepEditing) mode.value = Mode.Browse
     }
 
-    // ------------------------------------------------------------------ operações de trilha
+    // ------------------------------------------------------------------ operações de trilha, MDE em lote e irradiação
+
+    fun applyDemToFeature(featureId: Long, overwrite: Boolean) {
+        val f = features.value.firstOrNull { it.id == featureId } ?: return
+        io("Aplicando altitude do MDE…") {
+            val (ng, count) = TrackOps.applyElevation(f.geom, overwrite) { la, lo -> app.dem.sample(la, lo) }
+            if (count == 0) {
+                message.value = "Nenhum vértice atualizado (baixe o MDE da região em Mapas offline)"
+                return@io
+            }
+            withContext(Dispatchers.Main) {
+                commit("Altitude MDE: ${f.name}", listOf(f), listOf(f.copy(geom = ng, eleSource = "dem")))
+                toast("MDE aplicado em $count vértice(s)")
+            }
+        }
+    }
+
+    fun applyDemToProject(projectId: Long, overwrite: Boolean) {
+        io("Aplicando MDE no projeto…") {
+            val fs = repo.features(listOf(projectId))
+            if (fs.isEmpty()) { message.value = "Projeto sem elementos"; return@io }
+            val before = ArrayList<GeoFeature>()
+            val after = ArrayList<GeoFeature>()
+            var totalVertices = 0
+            for (f in fs) {
+                val (ng, cnt) = TrackOps.applyElevation(f.geom, overwrite) { la, lo -> app.dem.sample(la, lo) }
+                if (cnt > 0) {
+                    before += f
+                    after += f.copy(geom = ng, eleSource = if (f.recorded) "dem" else f.eleSource)
+                    totalVertices += cnt
+                }
+            }
+            if (before.isEmpty()) {
+                message.value = "Nenhum vértice atualizado (baixe o MDE da região em Mapas offline)"
+                return@io
+            }
+            withContext(Dispatchers.Main) {
+                commit("Aplicar MDE em lote", before, after)
+                toast("MDE aplicado: ${after.size} elemento(s), $totalVertices vértice(s)")
+            }
+        }
+    }
+
+    fun openBearingOffset(purpose: String = "waypoint", origin: Coord? = null, originLabel: String? = null) {
+        val f = fix.value
+        val c = origin ?: if (f != null) Coord(f.lat, f.lon, f.altitude, f.time, f.accuracy?.toDouble()) else map.center()
+        val label = originLabel ?: if (origin == null && f != null) "Posição GPS atual" else "Centro do mapa"
+        dialog.value = Dialog.BearingOffset(c, label, purpose)
+    }
+
+    fun applyBearingOffset(target: Coord, purpose: String) {
+        dialog.value = null
+        when (purpose) {
+            "waypoint" -> {
+                if (target.ele != null) newWaypoint(target)
+                else sampleDemAsync(target.lat, target.lon) { ele -> newWaypoint(target.copy(ele = ele)) }
+                map.flyTo(target.lat, target.lon)
+            }
+            else -> drawAddCoord(target)
+        }
+    }
+
+    fun saveExternalGnss(mode: String, btAddress: String, btName: String, tcpHost: String, tcpPort: Int) {
+        app.settings.update {
+            it.copy(
+                gnssMode = mode,
+                gnssBtAddress = btAddress.trim(),
+                gnssBtName = btName.trim(),
+                gnssTcpHost = tcpHost.trim(),
+                gnssTcpPort = tcpPort.coerceIn(1, 65535),
+            )
+        }
+        app.applyExternalGnssSettings()
+    }
 
     fun reverse(id: Long, mode: TrackOps.TimeMode) {
         val f = features.value.firstOrNull { it.id == id } ?: return
@@ -948,7 +1266,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 300, 150, 300), -1))
         }
         runCatching {
-            android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 90).startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 400)
+            val tg = toneGen ?: android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 90).also { toneGen = it }
+            tg.startTone(android.media.ToneGenerator.TONE_PROP_BEEP2, 400)
         }
     }
 

@@ -214,8 +214,31 @@ object Shapefile {
 
     // ---------------------------------------------------------------- escrita
 
-    /** Gera um .zip com um shapefile por tipo de geometria (pontos, linhas, polígonos). */
-    fun writeZip(features: List<GeoFeature>, baseName: String, prjWkt: String = Crs.PRJ_SIRGAS2000): ByteArray {
+    /**
+     * Gera um .zip com um shapefile por tipo de geometria (pontos, linhas, polígonos).
+     * Suporta exportação em UTM ([useUtm] = true) e geometrias 3D PointZ/PolyLineZ/PolygonZ ([includeZ] = true).
+     */
+    fun writeZip(
+        features: List<GeoFeature>,
+        baseName: String,
+        prjWkt: String = Crs.PRJ_SIRGAS2000,
+        useUtm: Boolean = false,
+        prefs: CoordPrefs = CoordPrefs(),
+        includeZ: Boolean = false,
+    ): ByteArray {
+        val all = features.flatMap { it.geom.allCoords() }
+        val tm: TransverseMercator?
+        val effectivePrj: String
+        if (useUtm && all.isNotEmpty()) {
+            val c = GeoMath.centroid(all)
+            val zone = prefs.fixedZone ?: Utm.zoneFor(c.lat, c.lon)
+            val south = if (prefs.fixedZone != null) prefs.fixedSouth else c.lat < 0
+            tm = Utm.tm(zone, south, prefs.datum.ellipsoid)
+            effectivePrj = Crs.prjUtm(zone, south, prefs.datum)
+        } else {
+            tm = null
+            effectivePrj = prjWkt
+        }
         val bos = ByteArrayOutputStream()
         val safe = baseName.replace(Regex("[^A-Za-z0-9_\\-]"), "_").ifEmpty { "geomaps" }
         ZipOutputStream(bos).use { z ->
@@ -223,24 +246,38 @@ object Shapefile {
                 val fs = features.filter { it.type == t }
                 if (fs.isEmpty()) continue
                 val n = "${safe}_$suffix"
-                val (shp, shx) = writeShp(fs, t)
+                val hasZ = includeZ && fs.any { f -> f.geom.allCoords().any { it.ele != null } }
+                val (shp, shx) = writeShp(fs, t, tm, hasZ)
                 fun put(ext: String, b: ByteArray) { z.putNextEntry(ZipEntry("$n.$ext")); z.write(b); z.closeEntry() }
-                put("shp", shp); put("shx", shx); put("dbf", writeDbf(fs)); put("prj", prjWkt.toByteArray()); put("cpg", "UTF-8".toByteArray())
+                put("shp", shp); put("shx", shx); put("dbf", writeDbf(fs)); put("prj", effectivePrj.toByteArray()); put("cpg", "UTF-8".toByteArray())
             }
         }
         return bos.toByteArray()
     }
 
-    private fun writeShp(fs: List<GeoFeature>, t: GeomType): Pair<ByteArray, ByteArray> {
-        val shapeType = when (t) { GeomType.POINT -> 1; GeomType.LINE -> 3; GeomType.POLYGON -> 5 }
-        val recs = fs.map { f -> record(f.geom, shapeType) }
+    private fun projXY(c: Coord, tm: TransverseMercator?): Pair<Double, Double> =
+        if (tm != null) tm.forward(c.lat, c.lon) else (c.lon to c.lat)
+
+    private fun writeShp(fs: List<GeoFeature>, t: GeomType, tm: TransverseMercator?, hasZ: Boolean): Pair<ByteArray, ByteArray> {
+        val shapeType = when (t) {
+            GeomType.POINT -> if (hasZ) 11 else 1
+            GeomType.LINE -> if (hasZ) 13 else 3
+            GeomType.POLYGON -> if (hasZ) 15 else 5
+        }
+        val recs = fs.map { f -> record(f.geom, shapeType, tm, hasZ) }
         val all = fs.flatMap { it.geom.allCoords() }
-        val b = GeoMath.bounds(all) ?: GeoMath.Bounds(0.0, 0.0, 0.0, 0.0)
+        val xys = all.map { projXY(it, tm) }
+        val minX = xys.minOfOrNull { it.first } ?: 0.0
+        val maxX = xys.maxOfOrNull { it.first } ?: 0.0
+        val minY = xys.minOfOrNull { it.second } ?: 0.0
+        val maxY = xys.maxOfOrNull { it.second } ?: 0.0
+        val zMin = if (hasZ) all.minOfOrNull { it.ele ?: 0.0 } ?: 0.0 else 0.0
+        val zMax = if (hasZ) all.maxOfOrNull { it.ele ?: 0.0 } ?: 0.0 else 0.0
         val shpLen = 100 + recs.sumOf { 8 + it.size }
         val shp = ByteBuffer.allocate(shpLen)
         val shx = ByteBuffer.allocate(100 + 8 * recs.size)
-        header(shp, shpLen, shapeType, b)
-        header(shx, 100 + 8 * recs.size, shapeType, b)
+        header(shp, shpLen, shapeType, minX, minY, maxX, maxY, zMin, zMax)
+        header(shx, 100 + 8 * recs.size, shapeType, minX, minY, maxX, maxY, zMin, zMax)
         var off = 100
         recs.forEachIndexed { i, r ->
             shp.order(ByteOrder.BIG_ENDIAN).putInt(i + 1).putInt(r.size / 2)
@@ -251,19 +288,24 @@ object Shapefile {
         return shp.array() to shx.array()
     }
 
-    private fun header(bb: ByteBuffer, len: Int, type: Int, b: GeoMath.Bounds) {
+    private fun header(
+        bb: ByteBuffer, len: Int, type: Int,
+        minX: Double, minY: Double, maxX: Double, maxY: Double, zMin: Double, zMax: Double,
+    ) {
         bb.order(ByteOrder.BIG_ENDIAN).putInt(9994)
         repeat(5) { bb.putInt(0) }
         bb.putInt(len / 2)
         bb.order(ByteOrder.LITTLE_ENDIAN).putInt(1000).putInt(type)
-        bb.putDouble(b.minLon).putDouble(b.minLat).putDouble(b.maxLon).putDouble(b.maxLat)
-        repeat(4) { bb.putDouble(0.0) }
+        bb.putDouble(minX).putDouble(minY).putDouble(maxX).putDouble(maxY)
+        bb.putDouble(zMin).putDouble(zMax).putDouble(0.0).putDouble(0.0)
     }
 
-    private fun record(g: Geom, type: Int): ByteArray {
+    private fun record(g: Geom, type: Int, tm: TransverseMercator?, hasZ: Boolean): ByteArray {
         if (g is Geom.Pt) {
-            val bb = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-            bb.putInt(1).putDouble(g.c.lon).putDouble(g.c.lat)
+            val (x, y) = projXY(g.c, tm)
+            val bb = ByteBuffer.allocate(if (hasZ) 36 else 20).order(ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(type).putDouble(x).putDouble(y)
+            if (hasZ) bb.putDouble(g.c.ele ?: 0.0).putDouble(0.0) // Z, M
             return bb.array()
         }
         val parts: List<List<Coord>> = when (g) {
@@ -279,14 +321,24 @@ object Shapefile {
             else -> emptyList()
         }
         val nPts = parts.sumOf { it.size }
-        val bb = ByteBuffer.allocate(44 + 4 * parts.size + 16 * nPts).order(ByteOrder.LITTLE_ENDIAN)
+        val zBytes = if (hasZ) 16 + 8 * nPts + 16 + 8 * nPts else 0 // Zrange + Zarray + Mrange + Marray
+        val bb = ByteBuffer.allocate(44 + 4 * parts.size + 16 * nPts + zBytes).order(ByteOrder.LITTLE_ENDIAN)
         val all = parts.flatten()
-        val b = GeoMath.bounds(all)!!
-        bb.putInt(type).putDouble(b.minLon).putDouble(b.minLat).putDouble(b.maxLon).putDouble(b.maxLat)
+        val xys = all.map { projXY(it, tm) }
+        bb.putInt(type)
+            .putDouble(xys.minOf { it.first }).putDouble(xys.minOf { it.second })
+            .putDouble(xys.maxOf { it.first }).putDouble(xys.maxOf { it.second })
         bb.putInt(parts.size).putInt(nPts)
         var s = 0
         for (p in parts) { bb.putInt(s); s += p.size }
-        for (c in all) bb.putDouble(c.lon).putDouble(c.lat)
+        for ((x, y) in xys) bb.putDouble(x).putDouble(y)
+        if (hasZ) {
+            val zs = all.map { it.ele ?: 0.0 }
+            bb.putDouble(zs.min()).putDouble(zs.max())
+            for (z in zs) bb.putDouble(z)
+            bb.putDouble(0.0).putDouble(0.0)
+            repeat(nPts) { bb.putDouble(0.0) }
+        }
         return bb.array()
     }
 

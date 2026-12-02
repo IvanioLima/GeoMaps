@@ -27,6 +27,18 @@ class Crs private constructor(
         const val PRJ_SIRGAS2000 = """GEOGCS["GCS_SIRGAS_2000",DATUM["D_SIRGAS_2000",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"""
         const val PRJ_WGS84 = """GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]"""
 
+        /** Gera o WKT (.prj / GeoPackage SRS) para projeção UTM no datum e fuso escolhidos. */
+        fun prjUtm(zone: Int, south: Boolean, datum: DatumChoice): String {
+            val hemi = if (south) "S" else "N"
+            val cm = String.format(java.util.Locale.US, "%.1f", Utm.centralMeridian(zone))
+            val fn = if (south) "10000000.0" else "0.0"
+            val geogcs = if (datum == DatumChoice.WGS84) PRJ_WGS84 else PRJ_SIRGAS2000
+            val name = if (datum == DatumChoice.WGS84) "WGS_1984_UTM_Zone_${zone}$hemi" else "SIRGAS_2000_UTM_Zone_${zone}$hemi"
+            val epsg = if (datum == DatumChoice.WGS84) Utm.wgsEpsg(zone, south) else Utm.sirgasEpsg(zone, south)
+            val auth = epsg?.let { """,AUTHORITY["EPSG","$it"]""" } ?: ""
+            return """PROJCS["$name",$geogcs,PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",$fn],PARAMETER["Central_Meridian",$cm],PARAMETER["Scale_Factor",0.9996],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]$auth]"""
+        }
+
         fun parse(wkt: String?): Crs {
             if (wkt.isNullOrBlank()) return WGS84_GEO
             val w = wkt.uppercase().replace(" ", "")

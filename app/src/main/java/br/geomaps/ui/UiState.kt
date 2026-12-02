@@ -43,7 +43,7 @@ sealed interface Mode {
     data class PickArea(val purpose: String, val free: Boolean, val pts: List<Coord> = emptyList()) : Mode
 }
 
-enum class Screen { NONE, PROJECTS, LIST, SETTINGS, OFFLINE, VERSIONS, FORM, ABOUT }
+enum class Screen { NONE, PROJECTS, LIST, SETTINGS, OFFLINE, VERSIONS, FORM, CUSTOM_LAYERS, ABOUT }
 
 /** Ferramentas da edição de vértices. */
 enum class VertexTool(val label: String) { MOVE("Mover"), INSERT("Inserir"), DELETE("Excluir") }
@@ -70,8 +70,14 @@ sealed interface Dialog {
     data object FinishRecording : Dialog
     data class OfflineDownload(val purpose: String, val ring: List<Coord>, val free: Boolean) : Dialog
     data object Converter : Dialog
-    data class Photo(val path: String) : Dialog
+    data class Photo(val path: String, val label: String = "") : Dialog
     data class MoveToProject(val featureId: Long) : Dialog
+    /** Coleta média ponderada de coordenadas GPS (Waypoint Averaging). */
+    data class AverageWaypoint(val onPick: ((Coord) -> Unit)? = null) : Dialog
+    /** Criação de ponto ou vértice por azimute e distância (irradiação/offset). */
+    data class BearingOffset(val origin: Coord, val originLabel: String, val purpose: String = "waypoint") : Dialog
+    /** Aplicar altitude do MDE em lote num elemento ou projeto inteiro. */
+    data class ApplyDem(val featureId: Long?, val projectId: Long?, val title: String) : Dialog
 }
 
 data class ProfileState(
