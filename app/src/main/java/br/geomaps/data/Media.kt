@@ -95,10 +95,51 @@ class MediaStore(private val context: Context) {
             ex.saveAttributes()
         }
     }
+
+    /** Decodifica imagem redimensionada respeitando orientação EXIF (evita OOM). */
+    fun decodeSampled(f: File, maxDim: Int): Bitmap? {
+        if (!f.exists()) return null
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(f.absolutePath, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(opts.outWidth / sample, opts.outHeight / sample) > maxDim * 2) sample *= 2
+        val raw = BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+        val rot = runCatching {
+            when (ExifInterface(f.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        }.getOrDefault(0f)
+        val scale = if (maxOf(raw.width, raw.height) > maxDim) maxDim.toFloat() / maxOf(raw.width, raw.height) else 1f
+        if (rot == 0f && scale >= 0.999f) return raw
+        val m = android.graphics.Matrix().apply {
+            if (rot != 0f) postRotate(rot)
+            if (scale < 0.999f) postScale(scale, scale)
+        }
+        val out = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        if (out !== raw) raw.recycle()
+        return out
+    }
+
+    /** Retorna bytes da foto opcionalmente redimensionada (ex.: KMZ compacto para WhatsApp). */
+    fun photoBytesResized(name: String, maxDim: Int?, quality: Int = 82): ByteArray? {
+        val f = photoFile(name)
+        if (!f.exists()) return null
+        if (maxDim == null || maxDim <= 0) return f.readBytes()
+        val bmp = decodeSampled(f, maxDim) ?: return f.readBytes()
+        return try {
+            ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
+    }
 }
 
 object Net {
-    const val USER_AGENT = "GeoMaps/0.1 (Android; uso pessoal)"
+    const val USER_AGENT = "GeoMaps/1.1 (Android; uso pessoal)"
 
     fun open(url: String, timeout: Int = 20000): HttpURLConnection {
         val c = URL(url).openConnection() as HttpURLConnection
@@ -112,7 +153,9 @@ object Net {
 /** Desenha os ícones dos pontos (marcador colorido com emoji ou imagem importada). */
 class IconFactory(private val context: Context, private val media: MediaStore) {
     private val density = context.resources.displayMetrics.density
-    private val cache = HashMap<String, Bitmap>()
+    private val cache = object : android.util.LruCache<String, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+    }
 
     companion object {
         val EMOJIS = listOf(
@@ -125,11 +168,20 @@ class IconFactory(private val context: Context, private val media: MediaStore) {
         )
     }
 
-    fun imageId(iconKey: String, color: Int, scale: Float): String = "ic_" + Integer.toHexString((iconKey + "|" + color + "|" + scale).hashCode())
+    fun imageId(iconKey: String, color: Int, scale: Float): String {
+        val raw = "$iconKey|$color|${"%.2f".format(Locale.US, scale)}"
+        val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray())
+        return "ic_" + digest.take(8).joinToString("") { "%02x".format(it) }
+    }
 
     fun bitmap(iconKey: String, color: Int, scale: Float = 1f): Bitmap {
         val id = imageId(iconKey, color, scale)
-        return cache.getOrPut(id) { render(iconKey, color, scale) }
+        synchronized(cache) {
+            cache.get(id)?.let { if (!it.isRecycled) return it }
+        }
+        val rendered = render(iconKey, color, scale)
+        synchronized(cache) { cache.put(id, rendered) }
+        return rendered
     }
 
     private fun render(iconKey: String, color: Int, scale: Float): Bitmap {

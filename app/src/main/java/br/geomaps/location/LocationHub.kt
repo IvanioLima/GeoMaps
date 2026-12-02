@@ -66,13 +66,62 @@ class LocationHub(private val context: Context, private val settings: SettingsSt
     private var runningProfile: Pair<Long, Float>? = null
     private var geoidSep: Double? = null
     private var lastGpsFix = 0L
+    private var lastExternalFix = 0L
+    private var lastPublishedTime = 0L
     private var altConverter: Any? = null
+    private val mslQueue = kotlinx.coroutines.channels.Channel<Pair<Location, Double>>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    private val _externalStatus = MutableStateFlow<String?>(null)
+    val externalStatus: StateFlow<String?> = _externalStatus
 
     init {
         scope.launch {
             settings.flow.map { it.intervalMs to it.distanceM }.distinctUntilChanged().collect {
                 if (running) { stop(); start() }
             }
+        }
+        scope.launch(Dispatchers.IO) {
+            for ((copy, ellips) in mslQueue) {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    runCatching {
+                        val conv = (altConverter as? android.location.altitude.AltitudeConverter)
+                            ?: android.location.altitude.AltitudeConverter().also { altConverter = it }
+                        conv.addMslAltitudeToLocation(context, copy)
+                        if (copy.hasMslAltitude()) {
+                            val mslVal = copy.mslAltitudeMeters
+                            main.post {
+                                if (copy.time >= lastPublishedTime && System.currentTimeMillis() - lastExternalFix > 5000) {
+                                    publish(copy, mslVal, ellips)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Recebe posição de um receptor GNSS externo (NMEA). Tem prioridade sobre o GPS interno. */
+    fun onExternalFix(nf: br.geomaps.core.NmeaFix) {
+        val now = System.currentTimeMillis()
+        lastExternalFix = now
+        val ellips = if (nf.altMsl != null && nf.geoidSep != null) nf.altMsl + nf.geoidSep else null
+        main.post {
+            lastPublishedTime = nf.time
+            _satellites.value = nf.satellites to maxOf(nf.satellites, _satellites.value.second)
+            _fix.value = Fix(
+                lat = nf.lat, lon = nf.lon, altMsl = nf.altMsl, altEllipsoid = ellips,
+                accuracy = nf.accuracy?.toFloat(), speed = nf.speedMs?.toFloat(), bearing = nf.course?.toFloat(),
+                time = nf.time, satellites = nf.satellites, source = "GNSS externo", quality = nf.qualityLabel,
+            )
+            _status.value = "GNSS externo (${nf.qualityLabel})"
+        }
+    }
+
+    fun onExternalStatus(msg: String?) {
+        _externalStatus.value = msg
+        if (msg != null && System.currentTimeMillis() - lastExternalFix > 5000 && !running) {
+            _status.value = msg
         }
     }
 
@@ -126,6 +175,7 @@ class LocationHub(private val context: Context, private val settings: SettingsSt
 
     private val gnssCallback = object : GnssStatus.Callback() {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
+            if (System.currentTimeMillis() - lastExternalFix <= 5000) return
             var used = 0
             for (i in 0 until status.satelliteCount) if (status.usedInFix(i)) used++
             _satellites.value = used to status.satelliteCount
@@ -162,30 +212,24 @@ class LocationHub(private val context: Context, private val settings: SettingsSt
     }
 
     private fun onLocation(l: Location) {
+        // Enquanto houver GNSS externo ativo (< 5 s), ignora o GPS interno (fallback automático se cair)
+        if (System.currentTimeMillis() - lastExternalFix <= 5000) return
         if (l.provider == LocationManager.GPS_PROVIDER) lastGpsFix = System.currentTimeMillis()
         val ellips = if (l.hasAltitude()) l.altitude else null
         var msl: Double? = null
         if (Build.VERSION.SDK_INT >= 34) {
             if (!l.hasMslAltitude() && ellips != null) {
-                runCatching {
-                    val conv = (altConverter as? android.location.altitude.AltitudeConverter)
-                        ?: android.location.altitude.AltitudeConverter().also { altConverter = it }
-                    // A conversão pode ler um arquivo de modelo: faz em segundo plano e atualiza depois
-                    val copy = Location(l)
-                    Thread {
-                        runCatching {
-                            conv.addMslAltitudeToLocation(context, copy)
-                            if (copy.hasMslAltitude()) main.post { publish(copy, copy.mslAltitudeMeters, ellips) }
-                        }
-                    }.start()
-                }
-            } else if (l.hasMslAltitude()) msl = l.mslAltitudeMeters
+                mslQueue.trySend(Location(l) to ellips)
+            } else if (l.hasMslAltitude()) {
+                msl = l.mslAltitudeMeters
+            }
         }
         if (msl == null && ellips != null && geoidSep != null) msl = ellips - geoidSep!!
         publish(l, msl, ellips)
     }
 
     private fun publish(l: Location, msl: Double?, ellips: Double?) {
+        lastPublishedTime = l.time
         _fix.value = Fix(
             lat = l.latitude, lon = l.longitude, altMsl = msl, altEllipsoid = ellips,
             accuracy = if (l.hasAccuracy()) l.accuracy else null,

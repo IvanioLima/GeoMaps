@@ -50,7 +50,8 @@ class OfflineStore(
     val tilesRoot = File(context.filesDir, "tiles").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val main = Handler(Looper.getMainLooper())
-    private val jobs = HashMap<Long, Job>()
+    private val jobs = java.util.concurrent.ConcurrentHashMap<Long, Job>()
+    private val vectorRegions = java.util.concurrent.ConcurrentHashMap<Long, OfflineRegion>()
     private val _progress = MutableStateFlow<Map<Long, DownloadProgress>>(emptyMap())
     val progress: StateFlow<Map<Long, DownloadProgress>> = _progress
     private val _areas = MutableStateFlow<List<Db.OfflineArea>>(emptyList())
@@ -59,7 +60,12 @@ class OfflineStore(
     val messages: StateFlow<String?> = _messages
 
     init {
-        scope.launch { refresh() }
+        scope.launch {
+            for (a in db.offlineAreas()) {
+                if (a.status == "baixando") db.saveOfflineArea(a.copy(status = "interrompida"))
+            }
+            refresh()
+        }
     }
 
     fun consumeMessage() { _messages.value = null }
@@ -67,9 +73,11 @@ class OfflineStore(
     fun refresh() { _areas.value = db.offlineAreas() }
 
     private fun setProgress(id: Long, p: DownloadProgress?) {
-        val m = _progress.value.toMutableMap()
-        if (p == null) m.remove(id) else m[id] = p
-        _progress.value = m
+        synchronized(this) {
+            val m = _progress.value.toMutableMap()
+            if (p == null) m.remove(id) else m[id] = p
+            _progress.value = m
+        }
     }
 
     fun areaDir(id: Long) = File(tilesRoot, id.toString())
@@ -108,42 +116,54 @@ class OfflineStore(
         jobs[id] = scope.launch {
             val dir = areaDir(id).apply { mkdirs() }
             val done = AtomicLong(0); val failed = AtomicLong(0); val bytes = AtomicLong(0)
-            val ch = Channel<TileMath.Tile>(256)
-            coroutineScope {
-                launch { for (t in TileMath.tiles(b, minZ, maxZ, ring)) { if (!isActive) break; ch.send(t) }; ch.close() }
-                repeat(4) {
-                    launch {
-                        for (t in ch) {
-                            val f = File(dir, "${t.z}/${t.x}/${t.y}.img")
-                            if (!f.exists()) {
-                                var ok = false
-                                for (attempt in 0 until 3) {
-                                    ok = runCatching {
-                                        val c = Net.open(TileMath.url(urlTemplate, t), 20000)
-                                        if (c.responseCode in 200..299) {
-                                            val data = c.inputStream.use { it.readBytes() }
-                                            f.parentFile?.mkdirs()
-                                            f.writeBytes(data)
-                                            bytes.addAndGet(data.size.toLong())
-                                            true
-                                        } else c.responseCode == 404
-                                    }.getOrDefault(false)
-                                    if (ok) break
-                                }
-                                if (!ok) failed.incrementAndGet()
-                            } else bytes.addAndGet(f.length())
-                            val d = done.incrementAndGet()
-                            if (d % 25 == 0L || d == total) setProgress(id, DownloadProgress(d, total, failed.get()))
+            try {
+                val ch = Channel<TileMath.Tile>(256)
+                coroutineScope {
+                    launch { for (t in TileMath.tiles(b, minZ, maxZ, ring)) { if (!isActive) break; ch.send(t) }; ch.close() }
+                    repeat(4) {
+                        launch {
+                            for (t in ch) {
+                                if (!isActive) break
+                                val f = File(dir, "${t.z}/${t.x}/${t.y}.img")
+                                if (!f.exists()) {
+                                    var ok = false
+                                    for (attempt in 0 until 3) {
+                                        if (!isActive) break
+                                        ok = runCatching {
+                                            val c = Net.open(TileMath.url(urlTemplate, t), 20000)
+                                            if (c.responseCode in 200..299) {
+                                                val data = c.inputStream.use { it.readBytes() }
+                                                f.parentFile?.mkdirs()
+                                                f.writeBytes(data)
+                                                bytes.addAndGet(data.size.toLong())
+                                                true
+                                            } else c.responseCode == 404
+                                        }.getOrDefault(false)
+                                        if (ok) break
+                                    }
+                                    if (!ok) failed.incrementAndGet()
+                                } else bytes.addAndGet(f.length())
+                                val d = done.incrementAndGet()
+                                if (d % 25 == 0L || d == total) setProgress(id, DownloadProgress(d, total, failed.get()))
+                            }
                         }
                     }
                 }
+                val size = dirSize(dir)
+                db.saveOfflineArea(area.copy(id = id, size = size, tiles = done.get(), status = if (failed.get() > 0) "concluída (${failed.get()} falhas)" else "concluída"))
+                setProgress(id, null)
+                refresh()
+                enforceLimit(id)
+                _messages.value = "Download offline concluído: $name"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                val size = dirSize(dir)
+                runCatching { db.saveOfflineArea(area.copy(id = id, size = size, tiles = done.get(), status = "cancelada")) }
+                setProgress(id, null)
+                refresh()
+                throw e
+            } finally {
+                jobs.remove(id)
             }
-            val size = dirSize(dir)
-            db.saveOfflineArea(area.copy(id = id, size = size, tiles = done.get(), status = if (failed.get() > 0) "concluída (${failed.get()} falhas)" else "concluída"))
-            setProgress(id, null)
-            refresh()
-            enforceLimit(id)
-            _messages.value = "Download offline concluído: $name"
         }
         return id
     }
@@ -173,11 +193,13 @@ class OfflineStore(
                 setProgress(id, DownloadProgress(0, 1, message = "Preparando…"))
                 OfflineManager.getInstance(context).createOfflineRegion(def, meta, object : OfflineManager.CreateOfflineRegionCallback {
                     override fun onCreate(offlineRegion: OfflineRegion) {
+                        vectorRegions[id] = offlineRegion
                         scope.launch { db.saveOfflineArea(area.copy(id = id, regionId = offlineRegion.id)); refresh() }
                         offlineRegion.setObserver(object : OfflineRegion.OfflineRegionObserver {
                             override fun onStatusChanged(status: OfflineRegionStatus) {
                                 setProgress(id, DownloadProgress(status.completedResourceCount, status.requiredResourceCount))
                                 if (status.isComplete) {
+                                    vectorRegions.remove(id)
                                     offlineRegion.setDownloadState(OfflineRegion.STATE_INACTIVE)
                                     offlineRegion.setObserver(null)
                                     scope.launch {
@@ -221,25 +243,39 @@ class OfflineStore(
             val id = db.saveOfflineArea(area)
             refresh()
             val job = coroutineContext[Job]
+            if (job != null) jobs[id] = job
             try {
                 dem.download(b, src, { d, t -> setProgress(id, DownloadProgress(d.toLong(), t.toLong(), message = "Folhas do MDE")) }, { job?.isActive == false })
                 val size = dem.sizeFor(b, src)
                 db.saveOfflineArea(area.copy(id = id, size = size, tiles = dem.tilesFor(b).size.toLong(), status = "concluída"))
                 _messages.value = "MDE baixado: $name"
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                runCatching { db.saveOfflineArea(area.copy(id = id, size = dem.sizeFor(b, src), status = "cancelada")) }
+                throw e
             } catch (e: Exception) {
                 db.saveOfflineArea(area.copy(id = id, status = "erro: ${e.message}"))
                 _messages.value = "Erro ao baixar MDE: ${e.message}"
+            } finally {
+                jobs.remove(id)
+                setProgress(id, null)
+                refresh()
             }
-            setProgress(id, null)
-            refresh()
             enforceLimit(id)
-        }.also { /* jobs não guardados: o MDE é rápido e pode ser repetido */ }
+        }
     }
 
     // ------------------------------------------------------------------ exclusão e limite
 
     fun cancel(id: Long) {
         jobs.remove(id)?.cancel()
+        vectorRegions.remove(id)?.let { r ->
+            main.post {
+                runCatching {
+                    r.setDownloadState(OfflineRegion.STATE_INACTIVE)
+                    r.setObserver(null)
+                }
+            }
+        }
         setProgress(id, null)
     }
 

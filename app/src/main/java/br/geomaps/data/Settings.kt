@@ -43,6 +43,16 @@ data class Settings(
     val telemetry: Boolean = false,
     /** Conta Google usada na sincronização com o Drive ("" = desligada). */
     val syncAccount: String = "",
+    /** Estampa coordenada/data nas fotos tiradas pela câmera do app. */
+    val photoWatermark: Boolean = false,
+    /** Fonte GNSS: "internal", "bt" (Bluetooth SPP) ou "tcp" (TCP/IP NMEA). */
+    val gnssMode: String = "internal",
+    val gnssBtAddress: String = "",
+    val gnssBtName: String = "",
+    val gnssTcpHost: String = "",
+    val gnssTcpPort: Int = 10110,
+    /** IDs das camadas personalizadas (custom_sources) ativas como sobreposição. */
+    val activeOverlays: Set<Long> = emptySet(),
 ) {
     /** Chave usada de fato: a informada pelo usuário ou a chave padrão do GeoMaps. */
     val googleKeyEffective get() = googleKey.ifBlank { DEFAULT_GOOGLE_KEY }
@@ -51,8 +61,8 @@ data class Settings(
     val distanceM get() = if (gpsProfile == GpsProfile.CUSTOM) customDistanceM.toFloat() else gpsProfile.distanceM
 }
 
-/** Chave padrão da Google Map Tiles API do GeoMaps (projeto do usuário no Google Cloud). */
-const val DEFAULT_GOOGLE_KEY = "AIzaSyDnHzUpFxFUo-JFzdEUy3S1VPruYY15ZpY"
+/** Chave padrão da Google Map Tiles API do GeoMaps (injetada via BuildConfig). */
+val DEFAULT_GOOGLE_KEY: String get() = br.geomaps.BuildConfig.DEFAULT_GOOGLE_KEY
 
 class SettingsStore(context: Context) {
     private val sp: SharedPreferences = context.getSharedPreferences("geomaps_settings", Context.MODE_PRIVATE)
@@ -69,6 +79,7 @@ class SettingsStore(context: Context) {
 
     private fun load(): Settings {
         val d = Settings()
+        val overlays = sp.getString("activeOverlays", "")?.split(',')?.mapNotNull { it.trim().toLongOrNull() }?.toSet() ?: emptySet()
         return Settings(
             gpsProfile = runCatching { GpsProfile.valueOf(sp.getString("gpsProfile", d.gpsProfile.name)!!) }.getOrDefault(d.gpsProfile),
             customIntervalSec = sp.getInt("customIntervalSec", d.customIntervalSec),
@@ -94,6 +105,13 @@ class SettingsStore(context: Context) {
             keepScreenOn = sp.getBoolean("keepScreenOn", d.keepScreenOn),
             telemetry = sp.getBoolean("telemetry", d.telemetry),
             syncAccount = sp.getString("syncAccount", "")!!,
+            photoWatermark = sp.getBoolean("photoWatermark", d.photoWatermark),
+            gnssMode = sp.getString("gnssMode", d.gnssMode) ?: d.gnssMode,
+            gnssBtAddress = sp.getString("gnssBtAddress", "") ?: "",
+            gnssBtName = sp.getString("gnssBtName", "") ?: "",
+            gnssTcpHost = sp.getString("gnssTcpHost", "") ?: "",
+            gnssTcpPort = sp.getInt("gnssTcpPort", d.gnssTcpPort).coerceIn(1, 65535),
+            activeOverlays = overlays,
         )
     }
 
@@ -124,6 +142,13 @@ class SettingsStore(context: Context) {
             .putBoolean("keepScreenOn", s.keepScreenOn)
             .putBoolean("telemetry", s.telemetry)
             .putString("syncAccount", s.syncAccount)
+            .putBoolean("photoWatermark", s.photoWatermark)
+            .putString("gnssMode", s.gnssMode)
+            .putString("gnssBtAddress", s.gnssBtAddress.trim())
+            .putString("gnssBtName", s.gnssBtName.trim())
+            .putString("gnssTcpHost", s.gnssTcpHost.trim())
+            .putInt("gnssTcpPort", s.gnssTcpPort.coerceIn(1, 65535))
+            .putString("activeOverlays", s.activeOverlays.joinToString(","))
             .apply()
         _flow.value = s
     }

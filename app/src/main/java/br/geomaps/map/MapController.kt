@@ -14,6 +14,7 @@ import br.geomaps.data.IconFactory
 import br.geomaps.location.Fix
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
@@ -67,6 +68,9 @@ class MapController(private val context: Context, private val icons: IconFactory
     private val lastData = HashMap<String, String>()
     private var lastFeatures: List<GeoFeature> = emptyList()
     private var labels = true
+    private var pendingVectorOverlays: List<BaseMap> = emptyList()
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+    private var featuresJob: kotlinx.coroutines.Job? = null
 
     companion object {
         const val SRC_FEATURES = "gm"
@@ -128,12 +132,14 @@ class MapController(private val context: Context, private val icons: IconFactory
 
     fun setStyleJson(json: String, vector: Boolean = false) {
         val m = map ?: return
+        pendingVectorOverlays = emptyList()
         font = if (vector) arrayOf("Noto Sans Regular") else arrayOf("GeoMapsSans")
         m.setStyle(Style.Builder().fromJson(json)) { onStyle(it) }
     }
 
-    fun setStyleUrl(url: String) {
+    fun setStyleUrl(url: String, overlays: List<BaseMap> = emptyList()) {
         val m = map ?: return
+        pendingVectorOverlays = overlays
         font = arrayOf("Noto Sans Regular")
         m.setStyle(Style.Builder().fromUri(url)) { onStyle(it) }
     }
@@ -141,6 +147,22 @@ class MapController(private val context: Context, private val icons: IconFactory
     private fun onStyle(s: Style) {
         style = s
         addedImages.clear()
+        // Sobreposições raster personalizadas sobre estilos vetoriais (antes das camadas GeoMaps)
+        pendingVectorOverlays.forEachIndexed { i, o ->
+            val urls = o.tiles ?: return@forEachIndexed
+            if (urls.isEmpty()) return@forEachIndexed
+            val sid = "gm_vec_ovl_$i"
+            runCatching {
+                val ts = org.maplibre.android.style.sources.TileSet("2.1.0", *urls.toTypedArray()).apply {
+                    minZoom = 0f
+                    maxZoom = o.maxZoom.toFloat()
+                }
+                s.addSource(org.maplibre.android.style.sources.RasterSource(sid, ts, o.tileSize))
+                s.addLayer(org.maplibre.android.style.layers.RasterLayer(sid, sid).withProperties(
+                    PropertyFactory.rasterOpacity(o.opacity),
+                ))
+            }
+        }
         runCatching { s.addImage("gm-arrow", icons.locationArrow()) }
         fun src(id: String) = s.addSource(GeoJsonSource(id, lastData[id] ?: EMPTY))
         for (id in listOf(SRC_FEATURES, SRC_SEL, SRC_REC, SRC_DRAW, SRC_MEAS, SRC_NAV, SRC_PROF, SRC_AREA, SRC_LOC)) runCatching { src(id) }
@@ -265,29 +287,44 @@ class MapController(private val context: Context, private val icons: IconFactory
     fun setFeatures(features: List<GeoFeature>, showLabels: Boolean) {
         lastFeatures = features
         labels = showLabels
-        val s = style
-        val out = ArrayList<Map<String, Any?>>(features.size)
-        for (f in features) {
-            val kind = when (f.geom) { is Geom.Pt -> "P"; is Geom.Line -> "L"; is Geom.Poly -> "A" }
-            if (f.geom.allCoords().isEmpty()) continue
-            val props = LinkedHashMap<String, Any?>()
-            props["id"] = f.id
-            props["kind"] = kind
-            props["label"] = if (showLabels) f.name else ""
-            props["color"] = rgba(f.style.color)
-            props["fill"] = rgba(f.style.fill)
-            props["width"] = f.style.width.toDouble()
-            if (kind == "P") {
-                val imgId = icons.imageId(f.style.icon, f.style.color, f.style.iconScale)
-                if (s != null && s.isFullyLoaded && imgId !in addedImages) {
-                    runCatching { s.addImage(imgId, icons.bitmap(f.style.icon, f.style.color, f.style.iconScale)) }
-                    addedImages += imgId
+        featuresJob?.cancel()
+        featuresJob = scope.launch {
+            val (json, neededIcons) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val out = ArrayList<Map<String, Any?>>(features.size)
+                val iconSpecs = LinkedHashMap<String, Triple<String, Int, Float>>()
+                for (f in features) {
+                    val kind = when (f.geom) { is Geom.Pt -> "P"; is Geom.Line -> "L"; is Geom.Poly -> "A" }
+                    if (f.geom.allCoords().isEmpty()) continue
+                    val props = LinkedHashMap<String, Any?>()
+                    props["id"] = f.id
+                    props["kind"] = kind
+                    props["label"] = if (showLabels) f.name else ""
+                    props["color"] = rgba(f.style.color)
+                    props["fill"] = rgba(f.style.fill)
+                    props["width"] = f.style.width.toDouble()
+                    if (kind == "P") {
+                        val imgId = icons.imageId(f.style.icon, f.style.color, f.style.iconScale)
+                        iconSpecs.putIfAbsent(imgId, Triple(f.style.icon, f.style.color, f.style.iconScale))
+                        props["icon"] = imgId
+                    }
+                    out += feat(geometry(f.geom), props)
                 }
-                props["icon"] = imgId
+                fc(out) to iconSpecs
             }
-            out += feat(geometry(f.geom), props)
+            val s = style
+            if (s != null && s.isFullyLoaded) {
+                for ((imgId, spec) in neededIcons) {
+                    if (imgId !in addedImages) {
+                        val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                            icons.bitmap(spec.first, spec.second, spec.third)
+                        }
+                        runCatching { s.addImage(imgId, bmp) }
+                        addedImages += imgId
+                    }
+                }
+            }
+            push(SRC_FEATURES, json)
         }
-        push(SRC_FEATURES, fc(out))
     }
 
     /** Força recriar o desenho de um ícone (após importar imagens novas). */

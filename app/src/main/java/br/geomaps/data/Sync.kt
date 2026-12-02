@@ -146,7 +146,7 @@ class SyncManager(private val app: GeoMapsApp) {
             settings.putLong("sync_last", now)
             _state.value = State(lastSync = now, message = "Sincronizado")
             if (changed) {
-                app.repo.notifyChanged()
+                app.repo.notifyChanged(scheduleSync = false)
                 remoteApplied.value = remoteApplied.value + 1
             }
             return true

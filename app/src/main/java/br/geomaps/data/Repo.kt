@@ -29,7 +29,10 @@ class Repo(private val context: Context, val db: Db, val media: MediaStore, val 
     val changes: StateFlow<Long> = _changes
     /** Chamado a cada alteração (agenda a sincronização com o Drive). */
     var onChanged: (() -> Unit)? = null
-    fun notifyChanged() { _changes.value = _changes.value + 1; onChanged?.invoke() }
+    fun notifyChanged(scheduleSync: Boolean = true) {
+        _changes.value = _changes.value + 1
+        if (scheduleSync) onChanged?.invoke()
+    }
 
     fun projects() = db.projects()
 
@@ -152,17 +155,59 @@ class Repo(private val context: Context, val db: Db, val media: MediaStore, val 
 
     // ------------------------------------------------------------------ exportação
 
-    fun export(features: List<GeoFeature>, format: ExportFormat, name: String, prefs: CoordPrefs): ByteArray = when (format) {
+    fun export(
+        features: List<GeoFeature>,
+        format: ExportFormat,
+        name: String,
+        prefs: CoordPrefs,
+        options: br.geomaps.core.ExportOptions = br.geomaps.core.ExportOptions(),
+        useKm: Boolean = true,
+        demSampler: ((Double, Double) -> Double?)? = null,
+        mapSnapshot: android.graphics.Bitmap? = null,
+    ): ByteArray = when (format) {
         ExportFormat.KML -> Kml.writeKml(features, name)
-        ExportFormat.KMZ -> Kml.writeKmz(features, name, { key, color -> runCatching { icons.png(key, color) }.getOrNull() }, { p -> media.photoBytes(p) })
+        ExportFormat.KMZ -> Kml.writeKmz(
+            features, name,
+            { key, color -> runCatching { icons.png(key, color) }.getOrNull() },
+            { p ->
+                when (val maxPx = options.kmzPhotoMaxPx) {
+                    0 -> null
+                    null -> media.photoBytes(p)
+                    else -> media.photoBytesResized(p, maxPx)
+                }
+            },
+        )
         ExportFormat.GPX -> Gpx.write(features, name)
-        ExportFormat.SHP -> Shapefile.writeZip(features, name, if (prefs.datum == DatumChoice.WGS84) Crs.PRJ_WGS84 else Crs.PRJ_SIRGAS2000)
+        ExportFormat.SHP -> Shapefile.writeZip(
+            features, name,
+            prjWkt = if (prefs.datum == DatumChoice.WGS84) Crs.PRJ_WGS84 else Crs.PRJ_SIRGAS2000,
+            useUtm = options.useUtm,
+            prefs = prefs,
+            includeZ = options.includeZ,
+        )
         ExportFormat.GEOJSON -> GeoJsonIO.write(features, name)
         ExportFormat.CSV -> CsvIO.write(features, prefs)
-        ExportFormat.DXF -> Dxf.write(features, prefs).bytes
+        ExportFormat.DXF -> Dxf.write(features, prefs, textHeight = options.dxfTextHeight).bytes
         ExportFormat.GPKG -> {
             val tmp = File(context.cacheDir, "export_${System.currentTimeMillis()}.gpkg")
-            try { Gpkg.write(tmp, features, name); tmp.readBytes() } finally { tmp.delete(); File(tmp.path + "-journal").delete() }
+            try {
+                Gpkg.write(tmp, features, name, useUtm = options.useUtm, prefs = prefs)
+                tmp.readBytes()
+            } finally {
+                tmp.delete()
+                File(tmp.path + "-journal").delete()
+                File(tmp.path + "-wal").delete()
+                File(tmp.path + "-shm").delete()
+            }
         }
+        ExportFormat.PDF -> PdfReport.generate(
+            title = name,
+            features = features,
+            prefs = prefs,
+            useKm = useKm,
+            media = media,
+            demSampler = demSampler,
+            mapSnapshot = mapSnapshot,
+        )
     }
 }
